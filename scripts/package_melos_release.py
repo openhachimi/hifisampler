@@ -730,7 +730,8 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
         in_wav = work_dir / "oto" / "a.wav"
         write_synthetic_voice_wav(in_wav)
 
-        out_wav = work_dir / "phrase_out.wav"
+        out_wav_rel = "cat-smoke0123456789ab.wav"
+        out_wav = work_dir / out_wav_rel
         note1_wav = work_dir / "cache" / "note1.wav"
         note2_wav = work_dir / "cache" / "note2.wav"
 
@@ -744,7 +745,7 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
             f"@set oto={work_dir / 'oto'}\r\n"
             f"@set tool={wavtool_copied}\r\n"
             f"@set resamp={resamp_copied}\r\n"
-            f"@set output={out_wav}\r\n"
+            f"@set output={out_wav_rel}\r\n"
             "@set helper=temp_helper.bat\r\n"
             f"@set cachedir={work_dir / 'cache'}\r\n"
             '@del "%output%" 2>nul\r\n'
@@ -792,9 +793,9 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
         else:
             steps = [
                 [str(resamp_copied), str(in_wav), str(note1_wav), "C4", "100", "Ht15", "40", "600", "100", "-300", "100", "0", "!120", "AA"],
-                [str(wavtool_copied), str(out_wav), str(note1_wav), "0", "480@120+0", "0", "10", "0", "100", "100", "0", "0"],
+                [str(wavtool_copied), out_wav_rel, str(note1_wav), "0", "480@120+0", "0", "10", "0", "100", "100", "0", "0"],
                 [str(resamp_copied), str(in_wav), str(note2_wav), "D4", "100", "Ht15", "40", "600", "100", "-300", "100", "0", "!120", "AA"],
-                [str(wavtool_copied), str(out_wav), str(note2_wav), "0", "480@120+0", "0", "10", "0", "100", "100", "0", "0"],
+                [str(wavtool_copied), out_wav_rel, str(note2_wav), "0", "480@120+0", "0", "10", "0", "100", "100", "0", "0"],
             ]
             for idx, cmd in enumerate(steps, 1):
                 step_res = subprocess.run(
@@ -814,8 +815,13 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
                         f"POSIX step {idx} ({Path(cmd[0]).name}) failed rc={step_res.returncode}\nSTDOUT:\n{step_res.stdout}\nSTDERR:\n{step_res.stderr}\nSERVER LOG:\n{log_dump}"
                     )
 
+        leaked_server_wav = melos_dir / out_wav_rel
+        if leaked_server_wav.exists():
+            raise AssertionError(
+                f"Relative output WAV leaked into server directory instead of client CWD: {leaked_server_wav}"
+            )
         if not out_wav.is_file():
-            raise AssertionError(f"Phrase output WAV not created: {out_wav}")
+            raise AssertionError(f"Phrase output WAV not created in client CWD: {out_wav}")
         sr, n_frames, dur_s, rms, peak = read_wav_stats(out_wav)
         if sr != 44100 or dur_s < 0.7 or rms <= 1e-4:
             raise AssertionError(
@@ -893,7 +899,7 @@ def write_platform_summary_json(out_dir: Path, pkg_platform: str, assets: list[t
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Package Melos release archives and run isolated smoke tests.")
-    parser.add_argument("--version", default="v0.2.0", help="Release tag version (default: v0.2.0)")
+    parser.add_argument("--version", default="v0.2.1", help="Release tag version (default: v0.2.1)")
     parser.add_argument(
         "--platform",
         default=None,

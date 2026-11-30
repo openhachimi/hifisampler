@@ -44,11 +44,11 @@ Traditional UTAU / OpenUtau resamplers are constrained to per-note synthesis, pr
 
 No Rust toolchain, Python installation, or manual dependency/model setup required:
 
-1. Download the Melos All-in-One archive for your platform from [Releases](https://github.com/openhachimi/hifisampler/releases) (under `v0.2.0-melos`):
-   - **Windows x64**: `melos-v0.2.0-win64-dml.zip` (DirectML GPU + CPU ONNX Runtime for AMD / Intel / NVIDIA GPUs + pre-packaged ONNX models)
-   - **macOS Apple Silicon (M-series)**: `melos-v0.2.0-macos-arm64-coreml.tar.gz` (arm64 CoreML / CPU ONNX Runtime + ONNX models)
-   - **macOS Intel**: `melos-v0.2.0-macos-x64-coreml.tar.gz` (x86_64 CoreML / CPU ONNX Runtime + ONNX models)
-   - **Linux x64 / ARM64**: `melos-v0.2.0-linux-x64-aio.tar.gz` / `melos-v0.2.0-linux-arm64-aio.tar.gz` (CPU ONNX Runtime + ONNX models; pure Apache-2.0 `*-bins-only.*` archives without weights/runtime libraries are also provided per platform)
+1. Download the Melos All-in-One archive for your platform from [Releases](https://github.com/openhachimi/hifisampler/releases) (under `v0.2.1-melos`):
+   - **Windows x64**: `melos-v0.2.1-win64-dml.zip` (DirectML GPU + CPU ONNX Runtime for AMD / Intel / NVIDIA GPUs + pre-packaged ONNX models)
+   - **macOS Apple Silicon (M-series)**: `melos-v0.2.1-macos-arm64-coreml.tar.gz` (arm64 CoreML / CPU ONNX Runtime + ONNX models)
+   - **macOS Intel**: `melos-v0.2.1-macos-x64-coreml.tar.gz` (x86_64 CoreML / CPU ONNX Runtime + ONNX models)
+   - **Linux x64 / ARM64**: `melos-v0.2.1-linux-x64-aio.tar.gz` / `melos-v0.2.1-linux-arm64-aio.tar.gz` (CPU ONNX Runtime + ONNX models; pure Apache-2.0 `*-bins-only.*` archives without weights/runtime libraries are also provided per platform)
    - **Versioning Convention**: To clearly distinguish releases in the shared repository, **Melos (`melos` branch) starts at `0.2.0` and uses even minor versions (`0.2.0`, `0.4.0`, `0.6.0`, ...)**, whereas **hifisampler (`main` branch) uses odd minor versions (`0.1.0`, `0.3.0`, `0.5.0`, ...)**. Melos also defaults to isolated port `8574` and beacon `~/.melos/server.json`, allowing safe side-by-side coexistence.
 2. **Initialize registration once on first use**:
    - **Windows**: Double-click `start.bat` once (creates `config.yaml`, registers `~/.melos/server.json`, and warms up the server).

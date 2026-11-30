@@ -44,11 +44,11 @@
 
 无需安装 Rust、Python 或手动配置任何环境与模型依赖：
 
-1. 前往 [Releases](https://github.com/openhachimi/hifisampler/releases) 下载对应系统的 Melos All-in-One 一键整合包（Release 标题 `v0.2.0-melos`）：
-   - **Windows x64**：`melos-v0.2.0-win64-dml.zip`（内置 DirectML 加速与完整 ONNX 模型，支持 AMD / Intel / NVIDIA 独显、核显及纯 CPU）
-   - **macOS（Apple Silicon M 系列）**：`melos-v0.2.0-macos-arm64-coreml.tar.gz`（内置 arm64 CoreML / CPU ONNX Runtime 与完整 ONNX 模型）
-   - **macOS（Intel）**：`melos-v0.2.0-macos-x64-coreml.tar.gz`（内置 x86_64 CoreML / CPU ONNX Runtime 与完整 ONNX 模型）
-   - **Linux x64 / ARM64**：`melos-v0.2.0-linux-x64-aio.tar.gz` / `melos-v0.2.0-linux-arm64-aio.tar.gz`（内置 ONNX Runtime 与完整 ONNX 模型；若需只含 Apache-2.0 纯程序的压缩包，也可按平台选择 `*-bins-only.*`）
+1. 前往 [Releases](https://github.com/openhachimi/hifisampler/releases) 下载对应系统的 Melos All-in-One 一键整合包（Release 标题 `v0.2.1-melos`）：
+   - **Windows x64**：`melos-v0.2.1-win64-dml.zip`（内置 DirectML 加速与完整 ONNX 模型，支持 AMD / Intel / NVIDIA 独显、核显及纯 CPU）
+   - **macOS（Apple Silicon M 系列）**：`melos-v0.2.1-macos-arm64-coreml.tar.gz`（内置 arm64 CoreML / CPU ONNX Runtime 与完整 ONNX 模型）
+   - **macOS（Intel）**：`melos-v0.2.1-macos-x64-coreml.tar.gz`（内置 x86_64 CoreML / CPU ONNX Runtime 与完整 ONNX 模型）
+   - **Linux x64 / ARM64**：`melos-v0.2.1-linux-x64-aio.tar.gz` / `melos-v0.2.1-linux-arm64-aio.tar.gz`（内置 ONNX Runtime 与完整 ONNX 模型；若需只含 Apache-2.0 纯程序的压缩包，也可按平台选择 `*-bins-only.*`）
    - **版本号约定（与 `main` 分支区分）**：为避免与同仓库的 `hifisampler`（`main` 分支，采用奇数次版本号 `0.1.0` / `0.3.0` / `0.5.0`……）混淆，**Melos（`melos` 分支）从 `0.2.0` 起步并采用偶数次版本号**（`0.2.0`、`0.4.0`、`0.6.0`……）。同时 Melos 默认使用独立端口 `8574` 与独立信标 `~/.melos/server.json`，可与旧版同机共存互不干扰。
 2. **首次使用时初始化注册并预热服务**：
    - **Windows**：双击运行一次目录中的 `start.bat`（会自动生成 `config.yaml`、注册 `~/.melos/server.json` 并启动后台推理服务）。
