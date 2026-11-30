@@ -148,6 +148,7 @@ fn eight_note_temp_bat_phrase_uses_single_vocoder_call_and_backfills_stubs() {
                     batch_id: Some(1001),
                     expected_steps: Some(8),
                     fallback_resampler_args: None,
+                    request_id: None,
                 },
                 &stats,
             )
@@ -221,6 +222,7 @@ fn batch_id_change_resets_incomplete_session_and_fallback_recovers_missing_sidec
                 batch_id: Some(77),
                 expected_steps: Some(3),
                 fallback_resampler_args: None,
+                request_id: None,
             },
             &stats,
         )
@@ -257,6 +259,7 @@ fn batch_id_change_resets_incomplete_session_and_fallback_recovers_missing_sidec
                     batch_id: Some(88),
                     expected_steps: Some(2),
                     fallback_resampler_args: Some(make_resampler_args(&in_wav, path, tone, "250")),
+                    request_id: None,
                 },
                 &stats,
             )
@@ -312,6 +315,7 @@ fn unix_wavtool_mode_resets_when_output_deleted_and_single_note_post_writes_no_m
                 batch_id: None,
                 expected_steps: None,
                 fallback_resampler_args: None,
+                request_id: None,
             },
             &stats,
         )
@@ -330,6 +334,7 @@ fn unix_wavtool_mode_resets_when_output_deleted_and_single_note_post_writes_no_m
                 batch_id: None,
                 expected_steps: None,
                 fallback_resampler_args: None,
+                request_id: None,
             },
             &stats,
         )
@@ -353,6 +358,7 @@ fn unix_wavtool_mode_resets_when_output_deleted_and_single_note_post_writes_no_m
                 batch_id: None,
                 expected_steps: None,
                 fallback_resampler_args: None,
+                request_id: None,
             },
             &stats,
         )
@@ -489,6 +495,7 @@ async fn rejects_non_wav_output_and_respects_external_wav_overwrite() {
         batch_id: None,
         expected_steps: None,
         fallback_resampler_args: None,
+        request_id: None,
     };
     let resp_wt = app
         .clone()
@@ -553,6 +560,7 @@ async fn rejects_non_wav_output_and_respects_external_wav_overwrite() {
                 batch_id: Some(500),
                 expected_steps: Some(1),
                 fallback_resampler_args: Some(make_resampler_args(&in_wav, &note_out, "C4", "250")),
+                request_id: None,
             },
             &stats,
         )
@@ -561,6 +569,89 @@ async fn rejects_non_wav_output_and_respects_external_wav_overwrite() {
     assert_eq!(onnx.vocoder_calls.load(Ordering::SeqCst), 0);
     assert_eq!(read_wav(&note_out).unwrap().samples.len(), 8820);
     assert_eq!(read_wav(&phrase_out).unwrap().samples.len(), 8820);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn missing_breath_wav_degrades_to_silence_and_request_id_deduplicates_retries() {
+    let tmp = std::env::temp_dir().join(format!("hifi_phrase_p02_{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&tmp).unwrap();
+    let in_wav = tmp.join("src.wav");
+    generate_sine_wav(&in_wav, 0.5);
+
+    let onnx = Arc::new(CountingMockOnnx::new());
+    let engine = RealResampleEngine::new(ServerConfig::default(), onnx.clone()).unwrap();
+    let stats = StatsCollector::default();
+
+    let n0 = tmp.join("res-0.wav");
+    let n2 = tmp.join("res-2.wav");
+    engine
+        .prepare_phrase_note(&make_resampler_args(&in_wav, &n0, "C4", "250"), &stats)
+        .unwrap();
+    engine
+        .prepare_phrase_note(&make_resampler_args(&in_wav, &n2, "E4", "250"), &stats)
+        .unwrap();
+
+    let phrase_out = tmp.join("cat-breath.wav");
+    // Step 0 (sent TWICE with same `request_id` simulating client HTTP retry!)
+    let req0 = WavtoolStepRequest {
+        output_file: phrase_out.to_string_lossy().into_owned(),
+        input_file: n0.to_string_lossy().into_owned(),
+        stp_ms: 0.0,
+        dur_ms: 200.0,
+        envelope: env_tokens(0.0),
+        commit: false,
+        batch_id: Some(9001),
+        expected_steps: Some(3),
+        fallback_resampler_args: None,
+        request_id: Some(424242),
+    };
+    engine.process_wavtool_step(req0.clone(), &stats).unwrap();
+    engine.process_wavtool_step(req0, &stats).unwrap();
+    assert_eq!(onnx.vocoder_calls.load(Ordering::SeqCst), 0);
+
+    // Step 1: Missing breath/rest WAV (`br-missing.wav` does NOT exist on disk!)
+    // Must degrade cleanly to a 100ms silence step instead of aborting the 3-note phrase!
+    engine
+        .process_wavtool_step(
+            WavtoolStepRequest {
+                output_file: phrase_out.to_string_lossy().into_owned(),
+                input_file: tmp.join("br-missing.wav").to_string_lossy().into_owned(),
+                stp_ms: 0.0,
+                dur_ms: 100.0,
+                envelope: env_tokens(0.0),
+                commit: false,
+                batch_id: Some(9001),
+                expected_steps: Some(3),
+                fallback_resampler_args: None,
+                request_id: Some(424243),
+            },
+            &stats,
+        )
+        .unwrap();
+    assert_eq!(onnx.vocoder_calls.load(Ordering::SeqCst), 0);
+
+    // Step 2 (final step, also retried once after commit!)
+    let req2 = WavtoolStepRequest {
+        output_file: phrase_out.to_string_lossy().into_owned(),
+        input_file: n2.to_string_lossy().into_owned(),
+        stp_ms: 0.0,
+        dur_ms: 200.0,
+        envelope: env_tokens(0.0),
+        commit: false,
+        batch_id: Some(9001),
+        expected_steps: Some(3),
+        fallback_resampler_args: None,
+        request_id: Some(424244),
+    };
+    engine.process_wavtool_step(req2.clone(), &stats).unwrap();
+    engine.process_wavtool_step(req2, &stats).unwrap();
+
+    assert_eq!(onnx.vocoder_calls.load(Ordering::SeqCst), 1);
+    let rendered = read_wav(&phrase_out).unwrap();
+    // 200ms + 100ms (silence) + 200ms = 500ms -> 22050 samples
+    assert_eq!(rendered.samples.len(), 22050);
 
     let _ = fs::remove_dir_all(&tmp);
 }

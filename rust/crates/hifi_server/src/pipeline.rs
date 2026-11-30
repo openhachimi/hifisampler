@@ -809,7 +809,24 @@ impl ResampleEngine for RealResampleEngine {
         let output_path = validate_phrase_output_path(&req.output_file)?;
         validate_step_timing(req.stp_ms, req.dur_ms)?;
         let envelope = WavtoolEnvelope::parse(&req.envelope).map_err(ResampleError::BadInput)?;
-        let kind = self.resolve_wavtool_step_kind(&req)?;
+        let kind = match self.resolve_wavtool_step_kind(&req) {
+            Ok(k) => k,
+            Err(ResampleError::InputNotFound(missing)) => {
+                tracing::warn!(
+                    "Wavtool input WAV not found ('{missing}'); substituting {:.1}ms silence step so phrase renders cleanly.",
+                    req.dur_ms
+                );
+                PhraseStepKind::Silence
+            }
+            Err(err) if req.expected_steps.is_some_and(|exp| exp > 1) => {
+                tracing::warn!(
+                    "Wavtool step input failed in multi-note batch ({err}); substituting {:.1}ms silence step.",
+                    req.dur_ms
+                );
+                PhraseStepKind::Silence
+            }
+            Err(err) => return Err(err),
+        };
         let step = PhraseStepRecord {
             kind,
             stp_ms: req.stp_ms,
@@ -828,9 +845,22 @@ impl ResampleEngine for RealResampleEngine {
         let (snapshot_steps, should_synthesize) = {
             let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
             let batch_changed = req.batch_id.is_some() && session.batch_id != req.batch_id;
+            if !batch_changed
+                && session.has_seen_request_id(req.request_id)
+                && (!session.committed || output_path.exists())
+            {
+                return Ok(());
+            }
+
+            let same_batch = req.batch_id.is_some() && session.batch_id == req.batch_id;
+            let stale_timeout = if same_batch {
+                Duration::from_secs(600)
+            } else {
+                Duration::from_secs(30)
+            };
             let stale_uncommitted = !session.steps.is_empty()
                 && !session.committed
-                && session.last_touched.elapsed() > Duration::from_secs(30);
+                && session.last_touched.elapsed() > stale_timeout;
             let repeat_committed_batch = session.committed
                 && session.steps.is_empty()
                 && req.batch_id.is_some()
@@ -856,12 +886,14 @@ impl ResampleEngine for RealResampleEngine {
                 session.batch_id = req.batch_id;
             }
             session.last_touched = Instant::now();
+            session.record_request_id(req.request_id);
+            session.attempted_steps += 1;
             session.steps.push(step);
 
             let should_synth = req.commit
                 || req
                     .expected_steps
-                    .is_none_or(|exp| session.steps.len() >= exp);
+                    .is_none_or(|exp| session.steps.len() >= exp || session.attempted_steps >= exp);
             if should_synth {
                 session.committed = true;
             }

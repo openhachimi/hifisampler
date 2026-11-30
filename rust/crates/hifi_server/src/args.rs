@@ -1,10 +1,10 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// Returns true if `path` denotes a platform null sink (`nul` or `/dev/null`).
+/// Returns true if `path` denotes a platform null sink (`nul`, `\\.\nul`, or `/dev/null`).
 pub fn is_null_output(path: &str) -> bool {
     let lower = path.trim().to_ascii_lowercase();
-    lower == "nul" || lower == "/dev/null"
+    matches!(lower.as_str(), "nul" | r"\\.\nul" | "//./nul" | "/dev/null")
 }
 
 /// Translate Wine-style paths (e.g. `Z:\home\...`, `C:\...`, `nul`) to POSIX paths.
@@ -207,7 +207,7 @@ pub fn split_arguments(input: &str) -> Result<Vec<String>, String> {
     args[1] = translate_wine_path(&args[1]);
 
     let out_lower = args[1].trim().to_ascii_lowercase();
-    if out_lower != "nul" && out_lower != "/dev/null" && !out_lower.ends_with(".wav") {
+    if !is_null_output(&args[1]) && !out_lower.ends_with(".wav") {
         return Err(format!(
             "Output file must end with .wav or be a null device, got: {}",
             args[1]

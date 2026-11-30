@@ -9,13 +9,17 @@ use hifi_server::pipeline::RealResampleEngine;
 use hifi_server::resampler::{OnnxRunner, ResampleError};
 use hifi_server::run_server_with_factory;
 use ndarray::{Array4, ArrayView2};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 struct RealOnnxRunner {
-    vocoder: VocoderSession,
-    hnsep: Option<HnsepSession>,
+    vocoder: RwLock<VocoderSession>,
+    hnsep: Option<RwLock<HnsepSession>>,
+    cpu_session_cfg: SessionConfig,
+    server_root: PathBuf,
+    vocoder_path: String,
+    hnsep_model_path: String,
 }
 
 impl RealOnnxRunner {
@@ -28,6 +32,10 @@ impl RealOnnxRunner {
             device: map_device_preference(cfg.device_preference),
             workers_hint: http_workers,
             ..SessionConfig::default()
+        };
+        let cpu_session_cfg = SessionConfig {
+            device: OnnxDevicePreference::Cpu,
+            ..session_cfg.clone()
         };
 
         let t0 = Instant::now();
@@ -47,16 +55,12 @@ impl RealOnnxRunner {
                     "Vocoder warmup failed on {} ({err}); retrying on CPUExecutionProvider",
                     vocoder.execution_provider()
                 );
-                let cpu_cfg = SessionConfig {
-                    device: OnnxDevicePreference::Cpu,
-                    ..session_cfg.clone()
-                };
                 vocoder = load_session_with_fallbacks(
                     "vocoder (CPU fallback)",
                     server_root,
                     &cfg.vocoder_path,
                     &[DEFAULT_VOCODER_ONNX_PATH],
-                    |p| VocoderSession::load_with_config(p, &cpu_cfg),
+                    |p| VocoderSession::load_with_config(p, &cpu_session_cfg),
                 )?;
                 vocoder
                     .warmup()
@@ -93,16 +97,12 @@ impl RealOnnxRunner {
                         "HN-SEP warmup failed on {} ({err}); retrying on CPUExecutionProvider",
                         sep.execution_provider()
                     );
-                    let cpu_cfg = SessionConfig {
-                        device: OnnxDevicePreference::Cpu,
-                        ..session_cfg.clone()
-                    };
                     sep = load_session_with_fallbacks(
                         "HN-SEP (CPU fallback)",
                         server_root,
                         &cfg.hnsep_model_path,
                         DEFAULT_HNSEP_ONNX_PATHS,
-                        |p| HnsepSession::load_with_config(p, &cpu_cfg),
+                        |p| HnsepSession::load_with_config(p, &cpu_session_cfg),
                     )?;
                     sep.warmup()
                         .map_err(|e| format!("HN-SEP warmup failed on CPU fallback: {e}"))?;
@@ -125,28 +125,77 @@ impl RealOnnxRunner {
                 .as_ref()
                 .is_some_and(|h| matches!(h.execution_provider(), ExecutionProvider::DirectMl));
 
-        Ok((Self { vocoder, hnsep }, directml_active))
+        Ok((
+            Self {
+                vocoder: RwLock::new(vocoder),
+                hnsep: hnsep.map(RwLock::new),
+                cpu_session_cfg,
+                server_root: server_root.to_path_buf(),
+                vocoder_path: cfg.vocoder_path.clone(),
+                hnsep_model_path: cfg.hnsep_model_path.clone(),
+            },
+            directml_active,
+        ))
     }
 }
 
 impl OnnxRunner for RealOnnxRunner {
     fn hnsep_uses_gpu(&self) -> bool {
-        self.hnsep.as_ref().is_some_and(HnsepSession::is_gpu_ep)
+        self.hnsep
+            .as_ref()
+            .is_some_and(|lock| lock.read().unwrap_or_else(|e| e.into_inner()).is_gpu_ep())
     }
 
     fn vocoder_uses_gpu(&self) -> bool {
-        self.vocoder.is_gpu_ep()
+        self.vocoder
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_gpu_ep()
     }
 
     fn run_hnsep_mask(&self, stft_tensor: &Array4<f32>) -> Result<Array4<f32>, ResampleError> {
-        let Some(hnsep) = self.hnsep.as_ref() else {
+        let Some(hnsep_lock) = self.hnsep.as_ref() else {
             return Err(ResampleError::Internal(
                 "HN-SEP model is disabled or unavailable".into(),
             ));
         };
-        hnsep
-            .forward(stft_tensor.view())
-            .map_err(|e| ResampleError::Internal(format!("HN-SEP inference failed: {e}")))
+        let (first_res, was_gpu) = {
+            let guard = hnsep_lock.read().unwrap_or_else(|e| e.into_inner());
+            (guard.forward(stft_tensor.view()), guard.is_gpu_ep())
+        };
+        match first_res {
+            Ok(mask) => Ok(mask),
+            Err(err) if was_gpu => {
+                {
+                    let mut wguard = hnsep_lock.write().unwrap_or_else(|e| e.into_inner());
+                    if wguard.is_gpu_ep() {
+                        tracing::warn!(
+                            "HN-SEP runtime inference failed on {} ({err}); hot-swapping to CPUExecutionProvider and retrying",
+                            wguard.execution_provider()
+                        );
+                        let cpu_sep = load_session_with_fallbacks(
+                            "HN-SEP (runtime CPU fallback)",
+                            &self.server_root,
+                            &self.hnsep_model_path,
+                            DEFAULT_HNSEP_ONNX_PATHS,
+                            |p| HnsepSession::load_with_config(p, &self.cpu_session_cfg),
+                        )
+                        .map_err(ResampleError::Internal)?;
+                        let _ = cpu_sep.warmup();
+                        *wguard = cpu_sep;
+                    }
+                }
+                let guard = hnsep_lock.read().unwrap_or_else(|e| e.into_inner());
+                guard.forward(stft_tensor.view()).map_err(|e| {
+                    ResampleError::Internal(format!(
+                        "HN-SEP inference failed after CPU fallback: {e}"
+                    ))
+                })
+            }
+            Err(err) => Err(ResampleError::Internal(format!(
+                "HN-SEP inference failed: {err}"
+            ))),
+        }
     }
 
     fn run_vocoder(
@@ -154,9 +203,48 @@ impl OnnxRunner for RealOnnxRunner {
         mel_n_mels_by_t: ArrayView2<f32>,
         f0: &[f32],
     ) -> Result<Vec<f32>, ResampleError> {
-        self.vocoder
-            .synthesize_mels_by_frames(mel_n_mels_by_t, f0)
-            .map_err(|e| ResampleError::Internal(format!("Vocoder inference failed: {e}")))
+        let (first_res, was_gpu) = {
+            let guard = self.vocoder.read().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.synthesize_mels_by_frames(mel_n_mels_by_t, f0),
+                guard.is_gpu_ep(),
+            )
+        };
+        match first_res {
+            Ok(wav) => Ok(wav),
+            Err(err) if was_gpu => {
+                {
+                    let mut wguard = self.vocoder.write().unwrap_or_else(|e| e.into_inner());
+                    if wguard.is_gpu_ep() {
+                        tracing::warn!(
+                            "Vocoder runtime inference failed on {} ({err}); hot-swapping to CPUExecutionProvider and retrying",
+                            wguard.execution_provider()
+                        );
+                        let cpu_voc = load_session_with_fallbacks(
+                            "vocoder (runtime CPU fallback)",
+                            &self.server_root,
+                            &self.vocoder_path,
+                            &[DEFAULT_VOCODER_ONNX_PATH],
+                            |p| VocoderSession::load_with_config(p, &self.cpu_session_cfg),
+                        )
+                        .map_err(ResampleError::Internal)?;
+                        let _ = cpu_voc.warmup();
+                        *wguard = cpu_voc;
+                    }
+                }
+                let guard = self.vocoder.read().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .synthesize_mels_by_frames(mel_n_mels_by_t, f0)
+                    .map_err(|e| {
+                        ResampleError::Internal(format!(
+                            "Vocoder inference failed after CPU fallback: {e}"
+                        ))
+                    })
+            }
+            Err(err) => Err(ResampleError::Internal(format!(
+                "Vocoder inference failed: {err}"
+            ))),
+        }
     }
 }
 

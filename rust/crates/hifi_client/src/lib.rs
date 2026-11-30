@@ -7,7 +7,7 @@ pub mod http;
 pub mod launcher;
 pub mod wavtool_cli;
 
-use args::{is_null_output, parse_utau_args, translate_wine_path};
+use args::{is_null_output, normalize_utau_raw_args, parse_utau_args, resolve_client_path};
 use bat_inspector::locate_and_inspect_temp_bat;
 use config::{resolve_server_location, resolve_target_port};
 use http::build_request_payload;
@@ -58,7 +58,9 @@ pub fn run_melos(raw_args: &[String]) -> i32 {
                 } else if let Some(info) =
                     locate_and_inspect_temp_bat(Some(Path::new(&parsed.out_file)), None)
                 {
-                    if info.is_active_melos_phrase_for_note(&parsed.out_file) {
+                    if info.is_active_melos_phrase_for_note(&parsed.out_file)
+                        && info.matches_inherited_batch_env()
+                    {
                         "/phrase/prepare"
                     } else {
                         "/"
@@ -91,10 +93,10 @@ pub fn run_resampler_with_endpoint(
         return 1;
     }
 
-    let mut wire_args = raw_args.to_vec();
+    let mut wire_args = normalize_utau_raw_args(raw_args);
     if wire_args.len() >= 2 {
-        wire_args[0] = translate_wine_path(&wire_args[0]);
-        wire_args[1] = translate_wine_path(&wire_args[1]);
+        wire_args[0] = resolve_client_path(&wire_args[0]);
+        wire_args[1] = resolve_client_path(&wire_args[1]);
     }
 
     let port = resolve_target_port();

@@ -30,8 +30,24 @@ impl BatInspection {
         stem.starts_with("melos")
     }
 
-    /// Returns true if `out_file` matches `@set output=` (filename or normalized path) inside `temp.bat`.
+    /// Returns true if `out_file` matches `@set output=` (resolved path or filename) inside `temp.bat`.
     pub fn matches_phrase_output(&self, out_file: &str) -> bool {
+        if let Some(resolved) = self.resolved_phrase_output_path() {
+            let res_str = resolved.to_string_lossy();
+            if normalize_cmp_path(&res_str) == normalize_cmp_path(out_file) {
+                return true;
+            }
+            // When `bat_path` has a concrete parent directory and `out_file` also carries a parent directory,
+            // require full path match so two folders with identical basenames cannot collide.
+            let bat_has_dir = self
+                .bat_path
+                .parent()
+                .is_some_and(|d| !d.as_os_str().is_empty());
+            let out_has_dir = out_file.contains(['\\', '/']);
+            if bat_has_dir && out_has_dir {
+                return false;
+            }
+        }
         let Some(ref bat_out) = self.output_path else {
             return false;
         };
@@ -45,7 +61,7 @@ impl BatInspection {
             return None;
         }
         let p = Path::new(raw);
-        if p.is_absolute() {
+        if p.is_absolute() || looks_like_windows_drive_path(raw) {
             Some(p.to_path_buf())
         } else {
             Some(match self.bat_path.parent() {
@@ -67,8 +83,48 @@ impl BatInspection {
     pub fn is_active_melos_phrase_for_note(&self, note_out_file: &str) -> bool {
         self.is_melos_wavtool()
             && self.references_resampler_output(note_out_file)
-            && self.mtime_age_secs.is_none_or(|age| age <= 300)
+            && self.mtime_age_secs.is_none_or(|age| age <= 900)
             && !self.phrase_output_exists_on_disk()
+    }
+
+    /// Verifies against explicit `tool` and `output` environment variables (`@set tool=...`,
+    /// `@set output=...`) inherited when `melos` is spawned by `cmd.exe` / Wine `cmd.exe` inside
+    /// `temp.bat`. Direct C# `ExeResampler` invocations (`convergence`, `simple`) lack these
+    /// batch-local environment variables, preventing stale `temp.bat` files from causing stub WAVs.
+    pub fn matches_inherited_batch_env_with(
+        &self,
+        env_tool: Option<&str>,
+        env_output: Option<&str>,
+    ) -> bool {
+        let Some(t) = env_tool
+            .map(|s| s.trim().trim_matches('"'))
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let Some(o) = env_output
+            .map(|s| s.trim().trim_matches('"'))
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let fname = file_name_cmp(t);
+        let stem = fname.rsplit_once('.').map_or(fname.as_str(), |(s, _)| s);
+        if !stem.starts_with("melos") {
+            return false;
+        }
+        let o_resolved = resolve_against_bat_dir(
+            o,
+            self.bat_path.parent().filter(|d| !d.as_os_str().is_empty()),
+        );
+        self.matches_phrase_output(&o_resolved) || self.matches_phrase_output(o)
+    }
+
+    /// Checks current process environment for `temp.bat`-injected `tool` and `output` variables.
+    pub fn matches_inherited_batch_env(&self) -> bool {
+        let env_tool = lookup_env_ci("tool");
+        let env_output = lookup_env_ci("output");
+        self.matches_inherited_batch_env_with(env_tool.as_deref(), env_output.as_deref())
     }
 
     /// Returns true if `note_out_file` is referenced as a resampler `%temp%` target inside `temp.bat`.
@@ -97,15 +153,84 @@ impl BatInspection {
 }
 
 #[inline]
-fn normalize_cmp_path(s: &str) -> String {
-    let mut trimmed = s.trim().trim_matches('"');
-    if cfg!(windows) {
-        if let Some(stripped) = trimmed.strip_prefix(r"\\?\") {
-            trimmed = stripped;
+fn looks_like_windows_drive_path(s: &str) -> bool {
+    let b = s.trim().as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+fn resolve_against_bat_dir(raw: &str, bat_dir: Option<&Path>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || crate::args::is_null_output(trimmed) {
+        return trimmed.to_string();
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() || looks_like_windows_drive_path(trimmed) {
+        return trimmed.to_string();
+    }
+    if let Some(dir) = bat_dir.filter(|d| !d.as_os_str().is_empty()) {
+        return dir.join(p).to_string_lossy().into_owned();
+    }
+    trimmed.to_string()
+}
+
+fn lookup_env_ci(key: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(key) {
+        return Some(v);
+    }
+    #[cfg(not(windows))]
+    {
+        for (k, v) in std::env::vars() {
+            if k.eq_ignore_ascii_case(key) {
+                return Some(v);
+            }
         }
-        trimmed.replace('/', "\\").to_ascii_lowercase()
+    }
+    None
+}
+
+fn lexical_clean_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                } else if !matches!(
+                    stack.last(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    stack.push(comp);
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    stack.iter().collect()
+}
+
+#[inline]
+fn normalize_cmp_path(s: &str) -> String {
+    let trimmed = s.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if cfg!(windows) {
+        let mut norm = trimmed.replace('/', "\\");
+        if norm.len() >= 8 && norm.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\unc\") {
+            norm = format!(r"\\{}", &norm[8..]);
+        } else if let Some(stripped) = norm.strip_prefix(r"\\?\") {
+            norm = stripped.to_string();
+        }
+        lexical_clean_path(Path::new(&norm))
+            .to_string_lossy()
+            .to_ascii_lowercase()
     } else {
-        trimmed.replace('\\', "/")
+        let norm = trimmed.replace('\\', "/");
+        lexical_clean_path(Path::new(&norm))
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -144,45 +269,141 @@ fn fnv1a_64_bat(bytes: &[u8], len: u64, mtime_ns: i128) -> u64 {
     hash
 }
 
-/// Decodes raw bytes as UTF-8 if valid, otherwise falls back to the supplied Windows ANSI codepage
-/// (passing `0` selects `CP_ACP` on Windows). On non-Windows hosts falls back cleanly to lossy UTF-8.
-pub fn decode_bat_bytes_with_codepage(bytes: &[u8], codepage: u32) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
+#[cfg(windows)]
+fn try_decode_mbcs_win32(bytes: &[u8], codepage: u32, strict: bool) -> Option<String> {
+    use windows_sys::Win32::Globalization::{MultiByteToWideChar, MB_ERR_INVALID_CHARS};
+    if bytes.is_empty() || bytes.len() > i32::MAX as usize {
+        return None;
     }
+    let flags = if strict { MB_ERR_INVALID_CHARS } else { 0 };
+    unsafe {
+        let wide_len = MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        );
+        if wide_len <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; wide_len as usize];
+        let written = MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            wide.as_mut_ptr(),
+            wide_len,
+        );
+        if written <= 0 {
+            return None;
+        }
+        wide.truncate(written as usize);
+        Some(String::from_utf16_lossy(&wide))
+    }
+}
+
+#[cfg(windows)]
+fn score_decoded_bat_paths(text: &str, bat_dir: Option<&Path>) -> usize {
+    let mut score = 0usize;
+    for raw_line in text.lines() {
+        let line = raw_line
+            .trim_start_matches('\u{FEFF}')
+            .trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '@')
+            .trim_end();
+        let Some(after_set) = strip_prefix_ci(line, "set ") else {
+            continue;
+        };
+        let Some((k, v)) = after_set.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        if !matches!(key.as_str(), "cachedir" | "oto" | "tool" | "resamp") {
+            continue;
+        }
+        let val = v.trim().trim_matches('"');
+        if val.is_empty() || val.contains('%') {
+            continue;
+        }
+        let p = Path::new(val);
+        if p.exists() {
+            score += 2;
+        }
+        if let Some(dir) = bat_dir {
+            if normalize_cmp_path(val) == normalize_cmp_path(&dir.to_string_lossy()) {
+                score += 3;
+            }
+        }
+    }
+    score
+}
+
+/// Decodes raw bytes from `temp.bat`, disambiguating Windows ANSI / CJK DBCS (`CP_ACP` such as
+/// GBK `936` or Shift-JIS `932`, where pairs like `小` `0xD0 0xA1` accidentally pass UTF-8 validation)
+/// against genuine UTF-8.
+pub fn decode_bat_bytes_smart(bytes: &[u8], codepage: u32, bat_dir: Option<&Path>) -> String {
+    if bytes.is_ascii() || bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Globalization::MultiByteToWideChar;
-        if !bytes.is_empty() && bytes.len() <= i32::MAX as usize {
-            unsafe {
-                let wide_len = MultiByteToWideChar(
-                    codepage,
-                    0,
-                    bytes.as_ptr(),
-                    bytes.len() as i32,
-                    std::ptr::null_mut(),
-                    0,
-                );
-                if wide_len > 0 {
-                    let mut wide = vec![0u16; wide_len as usize];
-                    let written = MultiByteToWideChar(
-                        codepage,
-                        0,
-                        bytes.as_ptr(),
-                        bytes.len() as i32,
-                        wide.as_mut_ptr(),
-                        wide_len,
-                    );
-                    if written > 0 {
-                        wide.truncate(written as usize);
-                        return String::from_utf16_lossy(&wide);
+        use windows_sys::Win32::Globalization::GetACP;
+        let effective_cp = if codepage == 0 {
+            unsafe { GetACP() }
+        } else {
+            codepage
+        };
+
+        if effective_cp != 65001 {
+            match std::str::from_utf8(bytes) {
+                Err(_) => {
+                    if let Some(s) = try_decode_mbcs_win32(bytes, effective_cp, false) {
+                        return s;
                     }
+                }
+                Ok(utf8_str) => {
+                    if let Some(acp_str) = try_decode_mbcs_win32(bytes, effective_cp, true) {
+                        if acp_str != utf8_str {
+                            let acp_score = score_decoded_bat_paths(&acp_str, bat_dir);
+                            let utf8_score = score_decoded_bat_paths(utf8_str, bat_dir);
+                            if acp_score > utf8_score {
+                                return acp_str;
+                            }
+                            if utf8_score > acp_score {
+                                return utf8_str.to_string();
+                            }
+                            // Tie-breaker when paths don't exist on disk (e.g. unit tests):
+                            // Explicit non-UTF8 `codepage` or CJK DBCS 2-byte mojibake (`U+0080..U+07FF`)
+                            // strongly indicates native `Encoding.GetEncoding(0)` (`CP_ACP`) bytes.
+                            if codepage != 0
+                                || (matches!(effective_cp, 932 | 936 | 949 | 950)
+                                    && utf8_str
+                                        .chars()
+                                        .any(|c| ('\u{0080}'..='\u{07FF}').contains(&c)))
+                            {
+                                return acp_str;
+                            }
+                        }
+                    }
+                    return utf8_str.to_string();
                 }
             }
         }
     }
-    let _ = codepage;
+
+    let _ = (codepage, bat_dir);
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Decodes raw bytes using `decode_bat_bytes_smart` without a directory hint.
+pub fn decode_bat_bytes_with_codepage(bytes: &[u8], codepage: u32) -> String {
+    decode_bat_bytes_smart(bytes, codepage, None)
 }
 
 fn expand_batch_vars(input: &str, vars: &HashMap<String, String>) -> String {
@@ -247,7 +468,10 @@ fn tokenize_batch_args(s: &str) -> Vec<String> {
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    debug_assert!(prefix.is_ascii());
+    if s.len() >= prefix.len()
+        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    {
         Some(&s[prefix.len()..])
     } else {
         None
@@ -262,7 +486,8 @@ pub fn parse_temp_bat_bytes(
     codepage: u32,
 ) -> BatInspection {
     let batch_id = fnv1a_64_bat(bytes, bytes.len() as u64, mtime_ns);
-    let text = decode_bat_bytes_with_codepage(bytes, codepage);
+    let bat_dir = bat_path.parent().filter(|d| !d.as_os_str().is_empty());
+    let text = decode_bat_bytes_smart(bytes, codepage, bat_dir);
     let mut vars: HashMap<String, String> = HashMap::new();
     let mut expected_steps = 0usize;
     let mut resampler_args_by_out: HashMap<String, Vec<String>> = HashMap::new();
@@ -318,18 +543,20 @@ pub fn parse_temp_bat_bytes(
             if is_helper {
                 expected_steps += 1;
                 if tokens.len() >= 9 {
-                    let in_wav = expand_batch_vars(&tokens[1], &vars)
+                    let in_wav_raw = expand_batch_vars(&tokens[1], &vars)
                         .trim_matches('"')
                         .to_string();
+                    let in_wav = resolve_against_bat_dir(&in_wav_raw, bat_dir);
                     let tone = tokens[2].clone();
                     let offset = tokens[5].clone();
                     let dur_req = tokens[6].clone();
                     let consonant = tokens[7].clone();
                     let cutoff = tokens[8].clone();
-                    let out_wav = vars
+                    let out_wav_raw = vars
                         .get("temp")
                         .map(|v| v.trim_matches('"').to_string())
                         .unwrap_or_default();
+                    let out_wav = resolve_against_bat_dir(&out_wav_raw, bat_dir);
                     let vel = vars
                         .get("vel")
                         .map(|v| v.trim_matches('"').to_string())
@@ -413,44 +640,101 @@ pub fn parse_temp_bat_bytes(
     }
 }
 
-/// Locates `temp.bat` adjacent to `primary_path`, `secondary_path`, or current directory.
+fn read_and_inspect_bat_file(path: PathBuf) -> Option<BatInspection> {
+    let bytes = fs::read(&path).ok()?;
+    let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let mtime_ns = modified
+        .map(|t| match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_nanos() as i128,
+            Err(e) => -(e.duration().as_nanos() as i128),
+        })
+        .unwrap_or(0);
+    let mtime_age_secs = modified
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .map(|d| d.as_secs());
+    let mut info = parse_temp_bat_bytes(path, &bytes, mtime_ns, 0);
+    info.mtime_age_secs = mtime_age_secs;
+    Some(info)
+}
+
+fn inspection_matches_targets(
+    info: &BatInspection,
+    primary_path: Option<&Path>,
+    secondary_path: Option<&Path>,
+) -> bool {
+    if primary_path.is_none() && secondary_path.is_none() {
+        return true;
+    }
+    for p in [primary_path, secondary_path].into_iter().flatten() {
+        let s = p.to_string_lossy();
+        if info.matches_phrase_output(&s) || info.references_resampler_output(&s) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Locates `temp.bat` (or fork-style `temp*.bat`) adjacent to `primary_path`, `secondary_path`, or CWD.
 pub fn locate_and_inspect_temp_bat(
     primary_path: Option<&Path>,
     secondary_path: Option<&Path>,
 ) -> Option<BatInspection> {
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
-    if let Some(p) = primary_path.and_then(Path::parent) {
-        if !p.as_os_str().is_empty() {
-            candidates.push(p.join("temp.bat"));
-        }
-    }
-    if let Some(p) = secondary_path.and_then(Path::parent) {
-        if !p.as_os_str().is_empty() {
-            candidates.push(p.join("temp.bat"));
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(3);
+    for maybe_dir in [
+        primary_path.and_then(Path::parent),
+        secondary_path.and_then(Path::parent),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !maybe_dir.as_os_str().is_empty() && !dirs.iter().any(|d| d == maybe_dir) {
+            dirs.push(maybe_dir.to_path_buf());
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("temp.bat"));
-    }
-
-    for cand in candidates {
-        if let Ok(bytes) = fs::read(&cand) {
-            let modified = fs::metadata(&cand).and_then(|m| m.modified()).ok();
-            let mtime_ns = modified
-                .map(|t| match t.duration_since(UNIX_EPOCH) {
-                    Ok(d) => d.as_nanos() as i128,
-                    Err(e) => -(e.duration().as_nanos() as i128),
-                })
-                .unwrap_or(0);
-            let mtime_age_secs = modified
-                .and_then(|t| SystemTime::now().duration_since(t).ok())
-                .map(|d| d.as_secs());
-            let mut info = parse_temp_bat_bytes(cand, &bytes, mtime_ns, 0);
-            info.mtime_age_secs = mtime_age_secs;
-            return Some(info);
+        if !dirs.iter().any(|d| d == &cwd) {
+            dirs.push(cwd);
         }
     }
-    None
+
+    let mut first_fallback: Option<BatInspection> = None;
+
+    for dir in dirs {
+        // Fast path: standard OpenUtau / UTAU `temp.bat`
+        let standard = dir.join("temp.bat");
+        if let Some(info) = read_and_inspect_bat_file(standard) {
+            if inspection_matches_targets(&info, primary_path, secondary_path) {
+                return Some(info);
+            }
+            if first_fallback.is_none() {
+                first_fallback = Some(info);
+            }
+        }
+
+        // Fallback: check any fresh `.bat` script (excluding `temp.bat` and `*helper*`) in case an
+        // OpenUtau fork (such as OpenUtau Lunai) uses custom or concurrent per-track batch filenames.
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let lower = name.to_ascii_lowercase();
+                if lower == "temp.bat" || !lower.ends_with(".bat") || lower.contains("helper") {
+                    continue;
+                }
+                if let Some(info) = read_and_inspect_bat_file(path) {
+                    if info.mtime_age_secs.is_none_or(|age| age <= 900)
+                        && inspection_matches_targets(&info, primary_path, secondary_path)
+                    {
+                        return Some(info);
+                    }
+                }
+            }
+        }
+    }
+
+    first_fallback
 }
 
 #[cfg(test)]
@@ -566,6 +850,39 @@ mod tests {
         #[cfg(windows)]
         assert!(args[0].contains("测试"), "decoded={}", args[0]);
         let _ = args;
+
+        // GBK bytes that ALSO happen to be valid 2-byte UTF-8 (`小雪` = [0xD0, 0xA1, 0xD1, 0xA9])
+        // plus RAMDisk root double-backslash `R:\\res-ambig.wav` and `\\?\UNC\` normalization!
+        let mut gbk_ambig = Vec::new();
+        gbk_ambig.extend_from_slice(b"@set oto=R:\\");
+        gbk_ambig.extend_from_slice(&[0xD0, 0xA1, 0xD1, 0xA9]); // `小雪` in CP936 (valid UTF-8 `Сѩ`!)
+        gbk_ambig.extend_from_slice(b"\r\n@set tool=R:\\Wavtools\\melos-wavtool.exe\r\n");
+        gbk_ambig.extend_from_slice(b"@set output=cat-ambig.wav\r\n");
+        gbk_ambig.extend_from_slice(b"@set helper=temp_helper.bat\r\n");
+        gbk_ambig.extend_from_slice(b"@set cachedir=R:\\\r\n");
+        gbk_ambig.extend_from_slice(b"@set params=100 0 !120 AA\r\n");
+        gbk_ambig.extend_from_slice(b"@set flag=\"\"\r\n@set vel=100\r\n");
+        gbk_ambig.extend_from_slice(b"@set temp=\"%cachedir%\\res-ambig.wav\"\r\n");
+        gbk_ambig
+            .extend_from_slice(b"@call %helper% \"%oto%\\in.wav\" C4 480@120 0 0 300 0 0 0\r\n");
+
+        let info_ambig = parse_temp_bat_bytes(PathBuf::from("R:\\temp.bat"), &gbk_ambig, 3, 936);
+        let ambig_args = info_ambig
+            .find_fallback_resampler_args(r"R:\res-ambig.wav")
+            .expect("R:\\\\res-ambig.wav must normalize to match R:\\res-ambig.wav");
+        #[cfg(windows)]
+        {
+            assert!(
+                ambig_args[0].contains("小雪"),
+                "GBK 2-byte UTF-8 collision misdecoded: {}",
+                ambig_args[0]
+            );
+            assert_eq!(
+                normalize_cmp_path(r"\\?\UNC\Server\Share\Cache\..\Cache\res-1.wav"),
+                r"\\server\share\cache\res-1.wav"
+            );
+        }
+        let _ = ambig_args;
     }
 
     #[test]
@@ -581,8 +898,8 @@ mod tests {
         let mut info = parse_temp_bat_bytes(bat_path, &bytes, 100, 0);
         assert!(info.is_active_melos_phrase_for_note(&note0_s));
 
-        // Aged > 300s -> inactive
-        info.mtime_age_secs = Some(301);
+        // Aged > 900s -> inactive
+        info.mtime_age_secs = Some(901);
         assert!(!info.is_active_melos_phrase_for_note(&note0_s));
         info.mtime_age_secs = Some(5);
         assert!(info.is_active_melos_phrase_for_note(&note0_s));

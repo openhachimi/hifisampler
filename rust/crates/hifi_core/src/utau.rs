@@ -203,9 +203,12 @@ pub fn midi_slice_to_hz(midi: &[f64]) -> Vec<f32> {
 pub fn parse_tempo(tempo: &str) -> Result<f64, UtauError> {
     let trimmed = tempo.trim();
     let num_str = trimmed.strip_prefix('!').unwrap_or(trimmed);
-    let parsed = num_str
-        .parse::<f64>()
-        .map_err(|_| UtauError::InvalidTempo(tempo.to_string()))?;
+    let parsed = if num_str.contains(',') && !num_str.contains('.') {
+        num_str.replace(',', ".").parse::<f64>()
+    } else {
+        num_str.parse::<f64>()
+    }
+    .map_err(|_| UtauError::InvalidTempo(tempo.to_string()))?;
     if !parsed.is_finite() {
         return Err(UtauError::InvalidTempo(tempo.to_string()));
     }

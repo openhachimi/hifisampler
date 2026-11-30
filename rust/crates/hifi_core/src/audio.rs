@@ -80,20 +80,47 @@ pub enum AudioError {
 
 /// Helper to determine if a destination path points to a platform null device.
 pub fn is_null_device(path: &Path) -> bool {
-    let s = path.to_string_lossy().trim().to_lowercase();
-    s == "nul" || s == "/dev/null"
+    let s = path.to_string_lossy();
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "nul" | r"\\.\nul" | "//./nul" | "/dev/null"
+    )
+}
+
+/// Converts paths approaching Windows `MAX_PATH (260)` to `\\?\` extended-length verbatim paths
+/// so temporary suffixes (`.{uuid}.tmp`, `_{flags}.hifi.bin`, `.melos`) never fail with `os error 3/206`.
+pub fn to_os_long_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        if path.as_os_str().len() >= 220 && !is_null_device(path) {
+            let s = path.to_string_lossy();
+            if !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\") {
+                let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+                let norm = abs.to_string_lossy().replace('/', "\\");
+                if norm.starts_with(r"\\?\") {
+                    return std::borrow::Cow::Owned(PathBuf::from(norm));
+                }
+                if let Some(unc_tail) = norm.strip_prefix(r"\\") {
+                    return std::borrow::Cow::Owned(PathBuf::from(format!(r"\\?\UNC\{unc_tail}")));
+                }
+                return std::borrow::Cow::Owned(PathBuf::from(format!(r"\\?\{norm}")));
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
 }
 
 /// Resolves an audio file path, supporting case-insensitive file matching and
 /// extension fallbacks (e.g. `.wav`, `.WAV`).
 pub fn resolve_audio_path(path: &Path) -> Result<PathBuf, AudioError> {
-    if path.exists() {
-        return Ok(path.to_path_buf());
+    let safe_path = to_os_long_path(path);
+    if safe_path.exists() {
+        return Ok(safe_path.into_owned());
     }
 
     // Try uppercase and lowercase extension variants
     for ext in &["wav", "WAV", "Wav"] {
-        let candidate = path.with_extension(ext);
+        let candidate = safe_path.with_extension(ext);
         if candidate.exists() {
             return Ok(candidate);
         }
@@ -224,18 +251,24 @@ pub fn write_wav(path: &Path, audio: &AudioBuffer) -> Result<(), AudioError> {
         return Ok(());
     }
 
-    if let Some(parent) = path.parent() {
+    let safe_dest = to_os_long_path(path);
+    if let Some(parent) = safe_dest.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+            let safe_parent = to_os_long_path(parent);
+            fs::create_dir_all(&safe_parent)?;
         }
     }
 
-    let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("audio");
+    let file_stem = safe_dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("audio");
     let tmp_file_name = format!(".{}.{}.tmp", file_stem, Uuid::new_v4().simple());
-    let tmp_path = match path.parent() {
+    let raw_tmp = match safe_dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.join(&tmp_file_name),
         _ => PathBuf::from(&tmp_file_name),
     };
+    let tmp_path = to_os_long_path(&raw_tmp).into_owned();
 
     // RAII temporary file cleanup on unexpected errors
     struct TmpCleanup<'a>(&'a Path);

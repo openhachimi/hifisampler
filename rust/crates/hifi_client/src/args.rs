@@ -18,10 +18,49 @@ pub struct UtauClientArgs {
     pub pitch_string: String,
 }
 
-/// Returns true if `path` denotes a platform null sink (`nul` or `/dev/null`).
+/// Returns true if `path` denotes a platform null sink (`nul`, `\\.\nul`, or `/dev/null`).
 pub fn is_null_output(path: &str) -> bool {
     let lower = path.trim().to_ascii_lowercase();
-    lower == "nul" || lower == "/dev/null"
+    matches!(lower.as_str(), "nul" | r"\\.\nul" | "//./nul" | "/dev/null")
+}
+
+fn strip_verbatim_if_safe(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        // Keep `\\?\` verbatim prefix whenever path >= 180 chars so server-appended
+        // suffixes (`_{flags}.hifi.bin.<uuid>.tmp`, `.melos`) never hit MAX_PATH (260).
+        if s.len() < 180 {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+/// Resolves a client-side CLI file path to an absolute path relative to the client's
+/// current working directory (after Wine path translation on POSIX), while preserving
+/// empty strings and platform null sinks (`nul` / `/dev/null`).
+///
+/// Critical for OpenUtau `ExeWavtool.cs` (`@set output=cat-<hash>.wav`) and classic UTAU,
+/// where the client runs inside `OpenUtau/Cache` with relative filenames while `hifiserver`
+/// runs inside its own installation directory.
+pub fn resolve_client_path(path_str: &str) -> String {
+    if path_str.trim().is_empty() {
+        return String::new();
+    }
+    if is_null_output(path_str) {
+        return translate_wine_path(path_str.trim());
+    }
+    let translated = translate_wine_path(path_str);
+    match std::path::absolute(Path::new(&translated)) {
+        Ok(abs) => strip_verbatim_if_safe(abs).to_string_lossy().into_owned(),
+        Err(_) => translated,
+    }
 }
 
 /// Returns true if `out_file` is either a null sink or ends with `.wav` (case-insensitive).
@@ -114,6 +153,20 @@ pub fn translate_wine_path(path_str: &str) -> String {
     }
 }
 
+/// Normalizes 12-argument classic UTAU invocations where an unquoted empty `@set flag=`
+/// collapses slot 4 (`!tempo` shifts to index 10 instead of 11), re-inserting `""` at slot 4.
+pub fn normalize_utau_raw_args(raw_args: &[String]) -> Vec<String> {
+    if raw_args.len() == 12 && raw_args[10].trim().starts_with('!') {
+        let mut out = Vec::with_capacity(13);
+        out.extend_from_slice(&raw_args[..4]);
+        out.push(String::new());
+        out.extend_from_slice(&raw_args[4..]);
+        out
+    } else {
+        raw_args.to_vec()
+    }
+}
+
 /// Validate and parse 4..=13 positional UTAU CLI arguments, filling defaults for omitted slots.
 pub fn parse_utau_args(raw_args: &[String]) -> Result<UtauClientArgs, String> {
     if raw_args.len() < 4 {
@@ -122,25 +175,31 @@ pub fn parse_utau_args(raw_args: &[String]) -> Result<UtauClientArgs, String> {
             raw_args.len()
         ));
     }
-    if !is_valid_output_path(&raw_args[1]) {
+    let norm_storage: Vec<String>;
+    let args: &[String] = if raw_args.len() == 12 && raw_args[10].trim().starts_with('!') {
+        norm_storage = normalize_utau_raw_args(raw_args);
+        &norm_storage
+    } else {
+        raw_args
+    };
+    if !is_valid_output_path(&args[1]) {
         return Err(format!(
             "Output file must end with .wav or be a null device, got: {}",
-            raw_args[1]
+            args[1]
         ));
     }
 
     let get_or = |idx: usize, default: &str| -> String {
-        raw_args
-            .get(idx)
+        args.get(idx)
             .cloned()
             .unwrap_or_else(|| default.to_string())
     };
 
     Ok(UtauClientArgs {
-        in_file: translate_wine_path(&raw_args[0]),
-        out_file: translate_wine_path(&raw_args[1]),
-        pitch: raw_args[2].clone(),
-        velocity: raw_args[3].clone(),
+        in_file: resolve_client_path(&args[0]),
+        out_file: resolve_client_path(&args[1]),
+        pitch: args[2].clone(),
+        velocity: args[3].clone(),
         flags: get_or(4, ""),
         offset: get_or(5, "0"),
         length: get_or(6, "1000"),

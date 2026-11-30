@@ -1,6 +1,6 @@
 //! Wavtool CLI argument parser and client dispatch for `melos-wavtool` / dual-role `melos`.
 
-use crate::args::translate_wine_path;
+use crate::args::resolve_client_path;
 use crate::bat_inspector::{locate_and_inspect_temp_bat, BatInspection};
 use crate::config::{resolve_server_location, resolve_target_port};
 use crate::launcher::{
@@ -33,6 +33,42 @@ struct WavtoolPayload {
     batch_id: Option<u64>,
     expected_steps: Option<usize>,
     fallback_resampler_args: Option<Vec<String>>,
+    request_id: Option<u64>,
+}
+
+fn generate_invocation_request_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let stack_salt = (&nanos as *const u64 as usize) as u64;
+    let mut h: u64 = 0xcbf29ce484222325;
+    for chunk in [nanos, pid, seq, stack_salt] {
+        for b in chunk.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+#[inline]
+fn parse_f64_locale_safe(raw: &str) -> Result<f64, std::num::ParseFloatError> {
+    let s = raw.trim();
+    if s.contains(',') && !s.contains('.') {
+        s.replace(',', ".").parse::<f64>()
+    } else {
+        s.parse::<f64>()
+    }
 }
 
 /// Lightweight parser mirroring `hifi_core::wavtool::parse_wavtool_duration_ms`.
@@ -42,9 +78,7 @@ pub fn parse_duration_ms_lightweight(raw: &str) -> Result<f64, String> {
         return Err("Empty wavtool duration argument".to_string());
     }
     if let Some((ticks_raw, rest_raw)) = s.split_once('@') {
-        let ticks: f64 = ticks_raw
-            .trim()
-            .parse()
+        let ticks: f64 = parse_f64_locale_safe(ticks_raw)
             .map_err(|_| format!("Invalid wavtool tick count in '{s}'"))?;
         if !ticks.is_finite() {
             return Err(format!("Non-finite wavtool tick count in '{s}'"));
@@ -67,8 +101,7 @@ pub fn parse_duration_ms_lightweight(raw: &str) -> Result<f64, String> {
         let (tempo_raw, corr) = match sep_idx {
             Some(idx) => {
                 let (t_part, c_part) = rest.split_at(idx);
-                let c: f64 = c_part
-                    .parse()
+                let c: f64 = parse_f64_locale_safe(c_part)
                     .map_err(|_| format!("Invalid wavtool duration correction in '{s}'"))?;
                 if !c.is_finite() {
                     return Err(format!("Non-finite wavtool correction in '{s}'"));
@@ -77,8 +110,7 @@ pub fn parse_duration_ms_lightweight(raw: &str) -> Result<f64, String> {
             }
             None => (rest, 0.0),
         };
-        let tempo: f64 = tempo_raw
-            .parse()
+        let tempo: f64 = parse_f64_locale_safe(tempo_raw)
             .map_err(|_| format!("Invalid wavtool tempo in '{s}'"))?;
         if !tempo.is_finite() {
             return Err(format!("Non-finite wavtool tempo in '{s}'"));
@@ -89,9 +121,8 @@ pub fn parse_duration_ms_lightweight(raw: &str) -> Result<f64, String> {
         }
         return Ok(ms);
     }
-    let ms: f64 = s
-        .parse()
-        .map_err(|_| format!("Invalid wavtool duration '{s}'"))?;
+    let ms: f64 =
+        parse_f64_locale_safe(s).map_err(|_| format!("Invalid wavtool duration '{s}'"))?;
     if !ms.is_finite() {
         return Err(format!("Non-finite wavtool duration '{s}'"));
     }
@@ -159,8 +190,8 @@ pub fn parse_wavtool_cli(raw_args: &[String]) -> Result<ParsedWavtoolCli, String
 
     let stp_ms = parse_duration_ms_lightweight(&positional[2])?;
     let dur_ms = parse_duration_ms_lightweight(&positional[3])?;
-    let env_tokens = positional[4..].to_vec();
-    match env_tokens.len() {
+    let raw_env = &positional[4..];
+    match raw_env.len() {
         0 | 2 => {}
         n if n >= 7 => {}
         other => {
@@ -169,19 +200,23 @@ pub fn parse_wavtool_cli(raw_args: &[String]) -> Result<ParsedWavtoolCli, String
             ));
         }
     }
-    for tok in &env_tokens {
-        let v: f64 = tok
-            .trim()
-            .parse()
+    let mut env_tokens = Vec::with_capacity(raw_env.len());
+    for tok in raw_env {
+        let v: f64 = parse_f64_locale_safe(tok)
             .map_err(|_| format!("Invalid wavtool envelope number: '{tok}'"))?;
         if !v.is_finite() {
             return Err(format!("Non-finite wavtool envelope number: '{tok}'"));
         }
+        if tok.contains(',') && !tok.contains('.') {
+            env_tokens.push(tok.trim().replace(',', "."));
+        } else {
+            env_tokens.push(tok.clone());
+        }
     }
 
     Ok(ParsedWavtoolCli {
-        output_file: translate_wine_path(&positional[0]),
-        input_file: translate_wine_path(&positional[1]),
+        output_file: resolve_client_path(&positional[0]),
+        input_file: resolve_client_path(&positional[1]),
         stp_ms,
         dur_ms,
         env_tokens,
@@ -214,8 +249,8 @@ pub fn build_wavtool_payload_with_inspection(
                     .cloned()
                     .map(|mut args| {
                         if args.len() >= 2 {
-                            args[0] = translate_wine_path(&args[0]);
-                            args[1] = translate_wine_path(&args[1]);
+                            args[0] = resolve_client_path(&args[0]);
+                            args[1] = resolve_client_path(&args[1]);
                         }
                         args
                     })
@@ -237,6 +272,7 @@ pub fn build_wavtool_payload_with_inspection(
         batch_id,
         expected_steps,
         fallback_resampler_args,
+        request_id: Some(generate_invocation_request_id()),
     };
     serde_json::to_string(&payload).expect("serializing WavtoolPayload is infallible")
 }
@@ -345,20 +381,22 @@ pub fn looks_like_wavtool_invocation(raw_args: &[String]) -> bool {
         if raw_args[3].contains('@') {
             return true;
         }
-        if !is_valid_midi_note_token(&raw_args[2]) && raw_args[2].trim().parse::<f64>().is_ok() {
+        if !is_valid_midi_note_token(&raw_args[2]) && parse_f64_locale_safe(&raw_args[2]).is_ok() {
             return true;
         }
         // $direct wavtool args have numeric stp + decimal duration (`{dur:F1}`) or 2-token env (`len == 6`)
-        if raw_args[2].trim().parse::<f64>().is_ok() {
+        if parse_f64_locale_safe(&raw_args[2]).is_ok() {
             let dur_tok = raw_args[3].trim();
-            if dur_tok.contains('.') && dur_tok.parse::<f64>().is_ok() {
+            if (dur_tok.contains('.') || dur_tok.contains(','))
+                && parse_f64_locale_safe(dur_tok).is_ok()
+            {
                 return true;
             }
             if raw_args.len() == 6
-                && dur_tok.parse::<f64>().is_ok()
+                && parse_f64_locale_safe(dur_tok).is_ok()
                 && !raw_args[4].trim().is_empty()
-                && raw_args[4].trim().parse::<f64>().is_ok()
-                && raw_args[5].trim().parse::<f64>().is_ok()
+                && parse_f64_locale_safe(&raw_args[4]).is_ok()
+                && parse_f64_locale_safe(&raw_args[5]).is_ok()
             {
                 return true;
             }
@@ -367,7 +405,7 @@ pub fn looks_like_wavtool_invocation(raw_args: &[String]) -> bool {
         if raw_args.len() >= 11
             && raw_args[4..11]
                 .iter()
-                .all(|t| t.trim().parse::<f64>().is_ok())
+                .all(|t| parse_f64_locale_safe(t).is_ok())
             && !raw_args.get(11).is_some_and(|s| s.trim().starts_with('!'))
         {
             return true;

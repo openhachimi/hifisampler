@@ -32,13 +32,21 @@ impl Default for WavtoolEnvelope {
     }
 }
 
+#[inline]
+fn parse_f64_locale_safe(raw: &str) -> Result<f64, std::num::ParseFloatError> {
+    let s = raw.trim();
+    if s.contains(',') && !s.contains('.') {
+        s.replace(',', ".").parse::<f64>()
+    } else {
+        s.parse::<f64>()
+    }
+}
+
 impl WavtoolEnvelope {
     /// Parses UTAU wavtool envelope tokens (`0`, `2`, or `7..` tokens).
     pub fn parse(tokens: &[String]) -> Result<Self, String> {
         let parse_f = |s: &str, name: &str| -> Result<f64, String> {
-            let v: f64 = s
-                .trim()
-                .parse()
+            let v: f64 = parse_f64_locale_safe(s)
                 .map_err(|_| format!("Invalid wavtool envelope {name}: '{s}'"))?;
             if !v.is_finite() {
                 return Err(format!("Non-finite wavtool envelope {name}: '{s}'"));
@@ -214,9 +222,7 @@ pub fn parse_wavtool_duration_ms(raw: &str) -> Result<f64, String> {
     }
 
     if let Some((ticks_raw, rest_raw)) = s.split_once('@') {
-        let ticks: f64 = ticks_raw
-            .trim()
-            .parse()
+        let ticks: f64 = parse_f64_locale_safe(ticks_raw)
             .map_err(|_| format!("Invalid wavtool tick count in '{s}'"))?;
         if !ticks.is_finite() {
             return Err(format!("Non-finite wavtool tick count in '{s}'"));
@@ -242,8 +248,7 @@ pub fn parse_wavtool_duration_ms(raw: &str) -> Result<f64, String> {
         let (tempo_raw, corr) = match sep_idx {
             Some(idx) => {
                 let (t_part, c_part) = rest.split_at(idx);
-                let c_val: f64 = c_part
-                    .parse()
+                let c_val: f64 = parse_f64_locale_safe(c_part)
                     .map_err(|_| format!("Invalid wavtool duration correction in '{s}'"))?;
                 if !c_val.is_finite() {
                     return Err(format!("Non-finite wavtool correction in '{s}'"));
@@ -253,8 +258,7 @@ pub fn parse_wavtool_duration_ms(raw: &str) -> Result<f64, String> {
             None => (rest, 0.0),
         };
 
-        let tempo: f64 = tempo_raw
-            .parse()
+        let tempo: f64 = parse_f64_locale_safe(tempo_raw)
             .map_err(|_| format!("Invalid wavtool tempo in '{s}'"))?;
         if !tempo.is_finite() {
             return Err(format!("Non-finite wavtool tempo in '{s}'"));
@@ -267,9 +271,8 @@ pub fn parse_wavtool_duration_ms(raw: &str) -> Result<f64, String> {
         return Ok(ms);
     }
 
-    let ms: f64 = s
-        .parse()
-        .map_err(|_| format!("Invalid wavtool duration '{s}'"))?;
+    let ms: f64 =
+        parse_f64_locale_safe(s).map_err(|_| format!("Invalid wavtool duration '{s}'"))?;
     if !ms.is_finite() {
         return Err(format!("Non-finite wavtool duration '{s}'"));
     }

@@ -50,50 +50,57 @@ pub struct ResampleJob {
 }
 
 impl ResampleJob {
-    pub fn from_raw_args(args: &[String]) -> Result<Self, ResampleError> {
-        if args.len() < 4 {
+    pub fn from_raw_args(raw_args: &[String]) -> Result<Self, ResampleError> {
+        if raw_args.len() < 4 {
             return Err(ResampleError::BadInput(format!(
                 "Expected at least 4 UTAU arguments, got {}",
-                args.len()
+                raw_args.len()
             )));
         }
+
+        let normalized_storage: Vec<String>;
+        let args: &[String] = if raw_args.len() == 12 && raw_args[10].trim().starts_with('!') {
+            // Classic UTAU unquoted empty `@set flag=` shifts 13 positional args down to 12
+            // (`!tempo` lands at index 10 instead of 11). Re-insert empty flags at index 4.
+            let mut v = Vec::with_capacity(13);
+            v.extend_from_slice(&raw_args[..4]);
+            v.push(String::new());
+            v.extend_from_slice(&raw_args[4..]);
+            normalized_storage = v;
+            &normalized_storage
+        } else {
+            raw_args
+        };
 
         fn arg_or<'a>(args: &'a [String], i: usize, def: &'a str) -> &'a str {
             args.get(i).map(String::as_str).unwrap_or(def)
         }
 
+        fn parse_f64_arg(raw: &str, err_msg: &str) -> Result<f64, ResampleError> {
+            let s = raw.trim();
+            let v = if s.contains(',') && !s.contains('.') {
+                s.replace(',', ".").parse::<f64>()
+            } else {
+                s.parse::<f64>()
+            }
+            .map_err(|_| ResampleError::BadInput(err_msg.to_string()))?;
+            if !v.is_finite() {
+                return Err(ResampleError::BadInput(err_msg.to_string()));
+            }
+            Ok(v)
+        }
+
         let pitch_midi =
             note_to_midi(&args[2]).map_err(|e| ResampleError::BadInput(e.to_string()))? as f64;
-        let velocity: f64 = args[3]
-            .trim()
-            .parse()
-            .map_err(|_| ResampleError::BadInput(format!("Invalid velocity: {}", args[3])))?;
+        let velocity: f64 = parse_f64_arg(&args[3], &format!("Invalid velocity: {}", args[3]))?;
         let flags = parse_flags(arg_or(args, 4, ""));
-        let offset_ms: f64 = arg_or(args, 5, "0")
-            .trim()
-            .parse()
-            .map_err(|_| ResampleError::BadInput("Invalid offset".into()))?;
-        let length_raw: f64 = arg_or(args, 6, "1000")
-            .trim()
-            .parse()
-            .map_err(|_| ResampleError::BadInput("Invalid length".into()))?;
+        let offset_ms: f64 = parse_f64_arg(arg_or(args, 5, "0"), "Invalid offset")?;
+        let length_raw: f64 = parse_f64_arg(arg_or(args, 6, "1000"), "Invalid length")?;
         let length_ms = (length_raw.round() as isize).max(1) as usize;
-        let consonant_ms: f64 = arg_or(args, 7, "0")
-            .trim()
-            .parse()
-            .map_err(|_| ResampleError::BadInput("Invalid consonant".into()))?;
-        let cutoff_ms: f64 = arg_or(args, 8, "0")
-            .trim()
-            .parse()
-            .map_err(|_| ResampleError::BadInput("Invalid cutoff".into()))?;
-        let volume: f64 = arg_or(args, 9, "100")
-            .trim()
-            .parse()
-            .map_err(|_| ResampleError::BadInput("Invalid volume".into()))?;
-        let modulation: f64 = arg_or(args, 10, "0")
-            .trim()
-            .parse()
-            .map_err(|_| ResampleError::BadInput("Invalid modulation".into()))?;
+        let consonant_ms: f64 = parse_f64_arg(arg_or(args, 7, "0"), "Invalid consonant")?;
+        let cutoff_ms: f64 = parse_f64_arg(arg_or(args, 8, "0"), "Invalid cutoff")?;
+        let volume: f64 = parse_f64_arg(arg_or(args, 9, "100"), "Invalid volume")?;
+        let modulation: f64 = parse_f64_arg(arg_or(args, 10, "0"), "Invalid modulation")?;
         let tempo = parse_tempo(arg_or(args, 11, "!100"))
             .map_err(|e| ResampleError::BadInput(e.to_string()))?;
         let pitch_string = arg_or(args, 12, "AA").to_string();

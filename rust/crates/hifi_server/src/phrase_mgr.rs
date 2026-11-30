@@ -41,13 +41,46 @@ pub fn note_sidecar_path(out_file: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn lexical_clean_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                } else if !matches!(
+                    stack.last(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    stack.push(comp);
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    stack.iter().collect()
+}
+
 #[inline]
 pub fn normalize_path_key(path: &Path) -> String {
-    let s = path.to_string_lossy().into_owned();
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim().trim_matches('"');
     if cfg!(windows) {
-        s.replace('/', "\\").to_ascii_lowercase()
+        let mut s = trimmed.replace('/', "\\");
+        if s.len() >= 8 && s.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\unc\") {
+            s = format!(r"\\{}", &s[8..]);
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest.to_string();
+        }
+        lexical_clean_path(Path::new(&s))
+            .to_string_lossy()
+            .to_ascii_lowercase()
     } else {
-        s
+        lexical_clean_path(Path::new(trimmed))
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -188,18 +221,24 @@ pub fn save_note_sidecar(path: &Path, note: &PreparedNote) -> Result<(), Sidecar
         ));
     }
 
-    if let Some(parent) = path.parent() {
+    let safe_dest = hifi_core::audio::to_os_long_path(path);
+    if let Some(parent) = safe_dest.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+            let safe_parent = hifi_core::audio::to_os_long_path(parent);
+            fs::create_dir_all(&safe_parent)?;
         }
     }
 
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("note");
+    let stem = safe_dest
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("note");
     let tmp_name = format!(".{}.{}.tmp", stem, Uuid::new_v4().simple());
-    let tmp_path = match path.parent() {
+    let raw_tmp = match safe_dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.join(&tmp_name),
         _ => PathBuf::from(&tmp_name),
     };
+    let tmp_path = hifi_core::audio::to_os_long_path(&raw_tmp).into_owned();
 
     struct TmpCleanup<'a>(&'a Path);
     impl<'a> Drop for TmpCleanup<'a> {
@@ -273,7 +312,8 @@ pub fn save_note_sidecar(path: &Path, note: &PreparedNote) -> Result<(), Sidecar
 
 /// Reads and validates a `PreparedNote` from `<out_file>.melos`.
 pub fn load_note_sidecar(path: &Path) -> Result<Option<PreparedNote>, SidecarError> {
-    let file = match File::open(path) {
+    let safe_path = hifi_core::audio::to_os_long_path(path);
+    let file = match File::open(&safe_path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(SidecarError::Io(e)),
@@ -524,6 +564,8 @@ pub struct WavtoolStepRequest {
     pub expected_steps: Option<usize>,
     #[serde(default)]
     pub fallback_resampler_args: Option<Vec<String>>,
+    #[serde(default)]
+    pub request_id: Option<u64>,
 }
 
 /// JSON note specification inside `POST /phrase/render`.
@@ -569,10 +611,14 @@ pub struct PhraseStepRecord {
     pub envelope: WavtoolEnvelope,
 }
 
+const MAX_SEEN_REQUEST_IDS: usize = 128;
+
 pub struct PhraseSession {
     pub batch_id: Option<u64>,
     pub committed: bool,
     pub last_touched: Instant,
+    pub attempted_steps: usize,
+    pub seen_request_ids: VecDeque<u64>,
     pub steps: Vec<PhraseStepRecord>,
 }
 
@@ -582,6 +628,8 @@ impl PhraseSession {
             batch_id,
             committed: false,
             last_touched: Instant::now(),
+            attempted_steps: 0,
+            seen_request_ids: VecDeque::with_capacity(16),
             steps: Vec::new(),
         }
     }
@@ -590,7 +638,26 @@ impl PhraseSession {
         self.batch_id = batch_id;
         self.committed = false;
         self.last_touched = Instant::now();
+        self.attempted_steps = 0;
+        self.seen_request_ids.clear();
         self.steps.clear();
+    }
+
+    pub fn has_seen_request_id(&self, req_id: Option<u64>) -> bool {
+        req_id.is_some_and(|id| self.seen_request_ids.contains(&id))
+    }
+
+    pub fn record_request_id(&mut self, req_id: Option<u64>) {
+        let Some(id) = req_id else {
+            return;
+        };
+        if self.seen_request_ids.contains(&id) {
+            return;
+        }
+        if self.seen_request_ids.len() >= MAX_SEEN_REQUEST_IDS {
+            self.seen_request_ids.pop_front();
+        }
+        self.seen_request_ids.push_back(id);
     }
 }
 

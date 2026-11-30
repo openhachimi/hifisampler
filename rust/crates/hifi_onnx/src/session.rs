@@ -757,8 +757,10 @@ fn append_execution_provider(
             {
                 use crate::ffi::AppendProviderDeviceIdFn;
 
-                let mut keys = Vec::new();
-                let mut vals = Vec::new();
+                let dev_id_c =
+                    CString::new(config.device_id.to_string()).expect("i32 formats without NUL");
+                let mut keys = vec![c"device_id".as_ptr()];
+                let mut vals = vec![dev_id_c.as_ptr()];
                 if config.disable_dml_metacommands {
                     keys.push(c"disable_metacommands".as_ptr());
                     vals.push(c"true".as_ptr());
@@ -772,7 +774,14 @@ fn append_execution_provider(
                         keys.len(),
                     )
                 } {
-                    return runtime.check_status(st);
+                    if st.is_null() {
+                        return Ok(());
+                    }
+                    let err = status_to_error(api, st);
+                    log::debug!(
+                        "Generic SessionOptionsAppendExecutionProvider(\"DML\") unsupported ({}); falling back to OrtSessionOptionsAppendExecutionProvider_DML",
+                        err
+                    );
                 }
 
                 let sym = runtime

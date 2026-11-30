@@ -385,6 +385,47 @@ pub fn resolve_server_location() -> ServerLocation {
         }
     }
 
+    // Sibling OpenUtau plugin layout fallback (e.g. Melos extracted into `OpenUtau/Resamplers/melos`
+    // or versioned `OpenUtau/Resamplers/melos-v0.2.0-win64-dml` while `melos-wavtool` runs from
+    // `OpenUtau/Wavtools/` before `start.bat` was ever run).
+    if let Some(openutau_root) = exe_dir.as_deref().and_then(Path::parent) {
+        for rel in [
+            Path::new("Resamplers").join("melos"),
+            Path::new("Wavtools").join("melos"),
+            PathBuf::from("Resamplers"),
+            PathBuf::from("Wavtools"),
+        ] {
+            let cand = openutau_root.join(rel);
+            if let Some(loc) = probe_server_dir(&cand, exe_dir.as_deref(), beacon.as_ref()) {
+                return loc;
+            }
+        }
+        for container in ["Resamplers", "Wavtools"] {
+            let dir_path = openutau_root.join(container);
+            if let Ok(entries) = std::fs::read_dir(&dir_path) {
+                for entry in entries.flatten() {
+                    let sub = entry.path();
+                    if !sub.is_dir() {
+                        continue;
+                    }
+                    let lower = sub
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if lower != "melos" && (lower.starts_with("melos") || lower.starts_with("hifi"))
+                    {
+                        if let Some(loc) =
+                            probe_server_dir(&sub, exe_dir.as_deref(), beacon.as_ref())
+                        {
+                            return loc;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Fallback: if only server_exe exists next to client exe, still allow launching
     if let Some(server_exe) =
         find_server_exe_in_candidates(exe_dir.as_deref(), None, beacon.as_ref())

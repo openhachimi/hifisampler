@@ -130,9 +130,11 @@ pub fn resolve_feature_cache_paths(base_path: &Path) -> (PathBuf, PathBuf) {
 /// `ERROR_SHARING_VIOLATION=32`, or `ErrorKind::PermissionDenied`).
 pub fn rename_with_retry(tmp: &Path, dest: &Path) -> io::Result<()> {
     const BACKOFF_MS: [u64; 3] = [20, 80, 200];
+    let safe_tmp = crate::audio::to_os_long_path(tmp);
+    let safe_dest = crate::audio::to_os_long_path(dest);
     let mut attempt = 0;
     loop {
-        match fs::rename(tmp, dest) {
+        match fs::rename(&safe_tmp, &safe_dest) {
             Ok(()) => return Ok(()),
             Err(e) if attempt < BACKOFF_MS.len() && is_retryable_rename_err(&e) => {
                 std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
@@ -394,21 +396,24 @@ pub fn save_cache_with_options(
     let cols_u32 = u32::try_from(cols).map_err(|_| CacheError::DimensionOverflow { rows, cols })?;
     let _ = ArrayView2::from_shape((rows, cols), flat_data)?;
 
-    if let Some(parent) = cache_path.parent() {
+    let safe_cache = crate::audio::to_os_long_path(cache_path);
+    if let Some(parent) = safe_cache.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+            let safe_parent = crate::audio::to_os_long_path(parent);
+            fs::create_dir_all(&safe_parent)?;
         }
     }
 
-    let file_name = cache_path
+    let file_name = safe_cache
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("cache.bin");
     let tmp_file_name = format!(".{file_name}.{}.tmp", Uuid::new_v4().simple());
-    let tmp_path = match cache_path.parent() {
+    let raw_tmp = match safe_cache.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.join(&tmp_file_name),
         _ => PathBuf::from(&tmp_file_name),
     };
+    let tmp_path = crate::audio::to_os_long_path(&raw_tmp).into_owned();
 
     // RAII temporary file cleanup on failure
     struct TmpCleanup<'a>(&'a Path);
@@ -504,11 +509,13 @@ fn load_cache_with_options_inner(
     known_src_sig: Option<Option<StatSig>>,
     reject_all_zero: bool,
 ) -> Result<Option<CachedFeatures>, CacheError> {
-    let file = match File::open(cache_path) {
+    let safe_cache = crate::audio::to_os_long_path(cache_path);
+    let file = match File::open(&safe_cache) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let candidate_npz = sibling_npz_path(cache_path);
-            let npz_file = match File::open(&candidate_npz) {
+            let candidate_npz = sibling_npz_path(&safe_cache);
+            let safe_npz = crate::audio::to_os_long_path(&candidate_npz);
+            let npz_file = match File::open(&safe_npz) {
                 Ok(f) => f,
                 Err(e2) if e2.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(e2) => return Err(CacheError::Io(e2)),
