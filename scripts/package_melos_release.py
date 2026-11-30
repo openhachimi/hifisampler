@@ -791,6 +791,11 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
                     f"Cold auto-launch temp.bat exited with {bat_res.returncode}\nSTDOUT:\n{bat_res.stdout}\nSTDERR:\n{bat_res.stderr}\nSERVER LOG:\n{log_dump}"
                 )
         else:
+            bat_sim_env = {
+                **sanitized_env,
+                "tool": str(wavtool_copied),
+                "output": out_wav_rel,
+            }
             steps = [
                 [str(resamp_copied), str(in_wav), str(note1_wav), "C4", "100", "Ht15", "40", "600", "100", "-300", "100", "0", "!120", "AA"],
                 [str(wavtool_copied), out_wav_rel, str(note1_wav), "0", "480@120+0", "0", "10", "0", "100", "100", "0", "0"],
@@ -801,7 +806,7 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
                 step_res = subprocess.run(
                     cmd,
                     cwd=str(work_dir),
-                    env=sanitized_env,
+                    env=bat_sim_env,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
