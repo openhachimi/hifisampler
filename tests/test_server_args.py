@@ -108,6 +108,14 @@ class TestSplitArguments:
         args_devnull = split_arguments("in.wav /dev/null C4 100")
         assert args_devnull[1].lower() in ("nul", "/dev/null")
 
+    def test_classic_utau_12_arg_empty_flag_normalized(self):
+        payload = json.dumps(["in.wav", "out.wav", "C4", "100", "15", "300", "40", "-100", "100", "0", "!120", "AA"])
+        args = split_arguments(payload)
+        assert len(args) == 13
+        assert args[4] == ""
+        assert args[5] == "15"
+        assert args[11] == "!120"
+
     def test_empty_payload_raises(self):
         with pytest.raises(ValueError, match="Empty request payload"):
             split_arguments("")

@@ -204,6 +204,33 @@ ensure_server_running() {
     fi
 }
 
+resolve_client_path() {
+    local p="$1"
+    if [ -z "$p" ]; then
+        printf '%s' "$p"
+        return 0
+    fi
+    case "$p" in
+        [nN][uU][lL]|"\\\\.\\"[nN][uU][lL]|"//./"[nN][uU][lL]|"/dev/null"|/*|[a-zA-Z]:\\*|[a-zA-Z]:/*)
+            printf '%s' "$p"
+            ;;
+        *)
+            printf '%s/%s' "$PWD" "$p"
+            ;;
+    esac
+}
+
+# Classic UTAU unquoted empty `@set flag=` shifts 13 positional args down to 12 (`!tempo` at $11)
+if [ "$#" -eq 12 ] && [[ "${11}" == \!* ]]; then
+    set -- "$1" "$2" "$3" "$4" "" "${@:5}"
+fi
+
+if [ "$#" -ge 2 ]; then
+    ARG1="$(resolve_client_path "$1")"
+    ARG2="$(resolve_client_path "$2")"
+    set -- "$ARG1" "$ARG2" "${@:3}"
+fi
+
 # Build JSON array payload {"args": [...]} in pure bash (zero subprocess overhead)
 JSON_PAYLOAD='{"args":['
 first=1

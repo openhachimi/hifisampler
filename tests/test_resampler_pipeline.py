@@ -575,3 +575,26 @@ class TestResamplerPipeline:
         mod_fry = np.percentile(env_fry, 95) / (np.percentile(env_fry, 15) + 1e-9)
         assert mod_fry > mod_orig * 2.5
         assert mod_fry > 4.0
+
+    def test_pure_consonant_zero_loop_issue37(self, synthetic_wav_pair):
+        """Pure fixed-consonant oto (`consonant >= end - offset`, Issue #37) must render cleanly without crossing cutoff."""
+        in_path, out_path = synthetic_wav_pair
+        Resampler(
+            in_file=str(in_path),
+            out_file=str(out_path),
+            pitch="C4",
+            velocity=100,
+            flags="He1",
+            offset=50,
+            length=300,
+            consonant=160,
+            cutoff=-150,
+            volume=100,
+            tempo="!120",
+            pitch_string="AA",
+        )
+        assert out_path.exists()
+        audio, fs = sf.read(str(out_path), dtype="float32")
+        assert fs == CONFIG.sample_rate
+        assert len(audio) > 0
+        assert np.all(np.isfinite(audio))

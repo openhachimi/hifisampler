@@ -105,7 +105,8 @@ class Program
         }
 
         ResolveTargetPortFast();
-        var (payload, mediaType) = BuildRequestPayload(args);
+        string[] normalizedArgs = NormalizeClientArgs(args);
+        var (payload, mediaType) = BuildRequestPayload(normalizedArgs);
 
         // --- Fast Path: Optimistic single-trip POST / ---
         var (fastSuccess, shouldEnsureServer) = await TryOptimisticPostAsync(payload, mediaType);
@@ -474,6 +475,64 @@ class Program
     //   if newlines, quotes, empty args, or leading '{'/'[' would break split_arguments).
     // - HIFISAMPLER_PROTOCOL=auto: Uses lightweight text/plain when args contain no whitespace/quotes/newlines,
     //   falling back to JSON whenever any arg contains spaces or special characters.
+    static bool IsNullDevice(string path)
+    {
+        string lower = (path ?? "").Trim().ToLowerInvariant();
+        return lower == "nul" || lower == @"\\.\nul" || lower == "//./nul" || lower == "/dev/null";
+    }
+
+    static bool LooksLikeWindowsDrivePath(string path)
+    {
+        return path.Length >= 3
+            && char.IsAsciiLetter(path[0])
+            && path[1] == ':'
+            && (path[2] == '\\' || path[2] == '/');
+    }
+
+    static string ResolveClientPath(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw) || IsNullDevice(raw))
+        {
+            return raw;
+        }
+        // Preserve Wine Windows-drive paths on POSIX so server-side translate_wine_path handles them
+        if (!OperatingSystem.IsWindows() && LooksLikeWindowsDrivePath(raw))
+        {
+            return raw;
+        }
+        try
+        {
+            return Path.GetFullPath(raw);
+        }
+        catch
+        {
+            return raw;
+        }
+    }
+
+    static string[] NormalizeClientArgs(string[] rawArgs)
+    {
+        string[] args;
+        if (rawArgs.Length == 12 && (rawArgs[10] ?? "").Trim().StartsWith('!'))
+        {
+            args = new string[13];
+            Array.Copy(rawArgs, 0, args, 0, 4);
+            args[4] = "";
+            Array.Copy(rawArgs, 4, args, 5, 8);
+        }
+        else
+        {
+            args = (string[])rawArgs.Clone();
+        }
+
+        if (args.Length >= 2)
+        {
+            args[0] = ResolveClientPath(args[0]);
+            args[1] = ResolveClientPath(args[1]);
+        }
+        return args;
+    }
+
     static (string Payload, string MediaType) BuildRequestPayload(string[] args)
     {
         string? protocolEnv = Environment.GetEnvironmentVariable("HIFISAMPLER_PROTOCOL")?.Trim().ToLowerInvariant();

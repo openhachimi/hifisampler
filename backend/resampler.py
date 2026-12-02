@@ -321,7 +321,7 @@ class Resampler:
         return features
 
     def resample(self, features):
-        if str(self.out_file).strip().lower() in ('nul', '/dev/null'):
+        if str(self.out_file).strip().lower() in ('nul', r'\\.\nul', '//./nul', '/dev/null'):
             logging.info('Null output file. Skipping...')
             return
 
@@ -365,11 +365,14 @@ class Resampler:
         logging.debug('Preparing interpolators.')
 
         length_req = self.length / 1000
-        stretch_length = end - con
+        raw_stretch_length = end - con
+        stretch_length = raw_stretch_length
         logging.debug(f'length_req: {length_req}')
         logging.debug(f'stretch_length: {stretch_length}')
 
-        if CONFIG.loop_mode or self.flags.get("He", 0) != 0:
+        # Skip loop reflection on pure fixed-consonant oto entries (`end <= con`, e.g. English VCCV
+        # `ng z` / `s k` transitions where `mel_loop` would be empty) so frames past `cutoff` never leak (#37).
+        if (CONFIG.loop_mode or self.flags.get("He", 0) != 0) and raw_stretch_length > 1e-6:
             # 添加循环拼接模式
             logging.debug('Looping.')
             con_frame = max(0, min(mel_origin.shape[1] - 1, int((con + thop_origin/2)//thop_origin)))
@@ -443,8 +446,13 @@ class Resampler:
             cut_left_mel_frames = 0
         logging.debug(f'stretched_t_mel: {stretched_t_mel.shape}')
 
+        t_sample_hi = (
+            min(t_area_origin[-1], max(t_area_origin[0], max(start, end)))
+            if raw_stretch_length <= 1e-6
+            else t_area_origin[-1]
+        )
         stretch_t_mel = np.clip(
-            stretch(stretched_t_mel, con, scaling_ratio), t_area_origin[0], t_area_origin[-1])
+            stretch(stretched_t_mel, con, scaling_ratio), t_area_origin[0], t_sample_hi)
         logging.debug(f'stretch_t_mel: {stretch_t_mel.shape}')
 
         new_start = start*vel - cut_left_mel_frames * thop

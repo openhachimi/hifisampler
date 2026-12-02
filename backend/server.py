@@ -30,7 +30,7 @@ def translate_wine_path(path_str: str) -> str:
     """Translate Wine paths (e.g. Z:\\home\\user\\foo.wav) to POSIX paths when running on Linux/macOS."""
     if os.name == "nt" or not path_str:
         return path_str
-    if path_str.strip().lower() in ("nul", "/dev/null"):
+    if path_str.strip().lower() in ("nul", r"\\.\nul", "//./nul", "/dev/null"):
         return "/dev/null"
     m = _WINE_DRIVE_RE.match(path_str)
     if not m:
@@ -79,11 +79,16 @@ def split_arguments(input_string: str) -> list[str]:
     if len(args) < 4:
         raise ValueError(f"Expected at least 4 UTAU arguments (in_file, out_file, pitch, velocity), got {len(args)}.")
 
+    # Classic UTAU unquoted empty `@set flag=` shifts 13 positional args down to 12
+    # (`!tempo` lands at index 10 instead of 11). Re-insert empty flags at index 4.
+    if len(args) == 12 and args[10].strip().startswith("!"):
+        args = args[:4] + [""] + args[4:]
+
     args[0] = translate_wine_path(args[0])
     args[1] = translate_wine_path(args[1])
 
     out_lower = args[1].strip().lower()
-    if out_lower not in ("nul", "/dev/null") and not out_lower.endswith(".wav"):
+    if out_lower not in ("nul", r"\\.\nul", "//./nul", "/dev/null") and not out_lower.endswith(".wav"):
         raise ValueError(f"Output file must end with .wav or be a null device, got: {args[1]}")
 
     return args
