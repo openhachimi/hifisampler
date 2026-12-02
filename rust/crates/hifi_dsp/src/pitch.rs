@@ -281,11 +281,15 @@ pub fn resample_mel_and_pitch(
 
     let length_rounded = params.length_ms.round_ties_even().max(1.0);
     let length_req = length_rounded / 1000.0;
-    let mut stretch_length = end - con;
+    let raw_stretch_length = end - con;
+    let mut stretch_length = raw_stretch_length;
 
-    // Optional loop_mode reflection (when CONFIG.loop_mode or He != 0)
+    // Optional loop_mode reflection (when CONFIG.loop_mode or He != 0).
+    // Skip loop reflection when `end <= con` (pure fixed-consonant oto entries such as English
+    // VCCV `ng z` / `s k` transitions where `mel_loop` would be empty) so frames past `cutoff`
+    // in multi-alias recordings are never reflected into the note tail (#37).
     let owned_looped: Option<Array2<f32>>;
-    let mel_src: ArrayView2<f32> = if params.loop_mode {
+    let mel_src: ArrayView2<f32> = if params.loop_mode && raw_stretch_length > 1e-6 {
         let con_frame = (((con + thop_origin / 2.0) / thop_origin).floor() as isize)
             .clamp(0, (n_origin_init as isize) - 1) as usize;
         let end_frame = (((end + thop_origin / 2.0) / thop_origin).floor() as isize)
@@ -320,6 +324,11 @@ pub fn resample_mel_and_pitch(
     let n_origin = mel_src.ncols();
     let t_origin_first = thop_origin / 2.0;
     let t_origin_last = (n_origin as f64 - 1.0) * thop_origin + thop_origin / 2.0;
+    let t_sample_hi = if raw_stretch_length <= 1e-6 {
+        end.max(start).clamp(t_origin_first, t_origin_last)
+    } else {
+        t_origin_last
+    };
 
     let scaling_ratio = if stretch_length <= 1e-6 {
         1.0
@@ -372,7 +381,7 @@ pub fn resample_mel_and_pitch(
             } else {
                 con + (tm - vel * con) / scaling_ratio
             };
-            s.clamp(t_origin_first, t_origin_last)
+            s.clamp(t_origin_first, t_sample_hi)
         })
         .collect();
 

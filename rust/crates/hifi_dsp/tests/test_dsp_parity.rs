@@ -708,3 +708,35 @@ fn test_stft_shape_and_fused_mel_tension_parity() {
     assert!(zero_v.iter().all(|&x| x == 0.0));
     assert_eq!(untouched_ap, ap);
 }
+
+#[test]
+fn test_pure_consonant_zero_loop_never_crosses_cutoff_issue37() {
+    // Simulate a 200-frame multi-alias VCCV recording (~580 ms at origin_hop=128, sr=44100):
+    // Frames 0..=80 belong to `ng z` (`mel = -6.0`); frames 85..200 belong to a loud next alias (`mel = +2.0`).
+    let mut mel_origin = Array2::<f32>::from_elem((128, 200), -6.0);
+    mel_origin.slice_mut(ndarray::s![.., 85..]).fill(2.0_f32);
+
+    // offset = 50ms, cutoff = -150ms -> start = 0.05s, end = 0.20s (~frame 68).
+    // consonant = 160ms -> con = 0.21s >= end (zero loopable stretch zone, Issue #37).
+    let params = ResampleTimeParams {
+        loop_mode: true,
+        offset_ms: 50.0,
+        cutoff_ms: -150.0,
+        consonant_ms: 160.0,
+        length_ms: 300.0,
+        ..ResampleTimeParams::default()
+    };
+
+    let out = resample_mel_and_pitch(mel_origin.view(), &[0], &params).unwrap();
+    assert_eq!(out.mel_render.nrows(), 128);
+    assert!(out.mel_render.ncols() > 10);
+    let max_val = out
+        .mel_render
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_val <= -5.99,
+        "Pure-consonant oto leaked frames past cutoff: max_val={max_val}"
+    );
+}
