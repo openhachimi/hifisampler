@@ -159,6 +159,52 @@ pub fn layout_phrase_timeline(items: &[PhraseTimelineItem], sample_rate: u32) ->
     }
 }
 
+/// Stack-First small buffer for per-frame overlapping pitch hits (typically 1..=2 notes).
+struct SmallPitchBuf {
+    inline: [(f64, f64); 4],
+    len: usize,
+    spill: Vec<(f64, f64)>,
+}
+
+impl SmallPitchBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [(0.0, 0.0); 4],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: (f64, f64)) {
+        if self.len < 4 {
+            self.inline[self.len] = item;
+            self.len += 1;
+        } else {
+            if self.spill.is_empty() {
+                self.spill.extend_from_slice(&self.inline);
+            }
+            self.spill.push(item);
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(f64, f64)] {
+        if self.len <= 4 {
+            &self.inline[..self.len]
+        } else {
+            &self.spill
+        }
+    }
+}
+
 /// Interpolates a single column vector from `[n_mels, n_cols]` Mel spectrogram at fractional frame `pos`.
 #[inline]
 fn sample_mel_column(mel: &Array2<f32>, pos: f64, out_lin: &mut [f32]) {
@@ -265,6 +311,31 @@ pub fn mel_note_unscaled_gain(slice: &PhraseNoteMelSlice) -> f64 {
     inv_scale * p_gain * vol
 }
 
+/// Determines `(is_head, is_tail)` Mel-island boundary flags for `span_idx`.
+///
+/// A `MelNote` is an island head (resp. tail) whenever no earlier (resp. later) `MelNote`
+/// overlaps its `[start_ms, end_ms]` span (for instance, at phrase outer boundaries or when
+/// separated by an external `DirectAudio` or `Silence` step).
+#[inline]
+pub fn mel_island_head_tail(
+    layout: &PhraseLayout,
+    mel_span_indices: &[usize],
+    span_idx: usize,
+) -> (bool, bool) {
+    let sp = &layout.spans[span_idx];
+    let has_prev_mel_overlap = mel_span_indices
+        .iter()
+        .copied()
+        .filter(|&other| other < span_idx)
+        .any(|other| layout.spans[other].end_ms > sp.start_ms + 1e-6);
+    let has_next_mel_overlap = mel_span_indices
+        .iter()
+        .copied()
+        .filter(|&other| other > span_idx)
+        .any(|other| layout.spans[other].start_ms < sp.end_ms - 1e-6);
+    (!has_prev_mel_overlap, !has_next_mel_overlap)
+}
+
 /// Builds continuous spliced Mel spectrogram `[n_mels, total_frames]` and F0 curve `[total_frames]`
 /// across the phrase timeline, with `PHRASE_PAD_FRAMES` context padding on both ends.
 ///
@@ -282,7 +353,6 @@ pub fn build_spliced_phrase_mel_and_f0(
     struct ActiveMelEntry<'a> {
         span_idx: usize,
         slice: &'a PhraseNoteMelSlice,
-        u_gain: f64,
         is_head: bool,
         is_tail: bool,
     }
@@ -301,33 +371,24 @@ pub fn build_spliced_phrase_mel_and_f0(
         return None;
     }
 
-    let first_mel_span_idx = mel_indices[0];
-    let last_mel_span_idx = *mel_indices.last().unwrap();
-
     let mut entries: Vec<ActiveMelEntry<'_>> = Vec::with_capacity(mel_indices.len());
-    let mut u_max = 0.0_f64;
     for &idx in &mel_indices {
         let sp = &layout.spans[idx];
         if let PhraseTimelineItem::MelNote(ref s) = layout.items[sp.item_index] {
-            let u = mel_note_unscaled_gain(s);
-            if u > u_max {
-                u_max = u;
-            }
+            let (is_head, is_tail) = mel_island_head_tail(layout, &mel_indices, idx);
             entries.push(ActiveMelEntry {
                 span_idx: idx,
                 slice: s,
-                u_gain: u,
-                is_head: idx == first_mel_span_idx,
-                is_tail: idx == last_mel_span_idx,
+                is_head,
+                is_tail,
             });
         }
     }
 
-    let phrase_scale = if u_max > 1.0 && u_max.is_finite() {
-        1.0 / u_max
-    } else {
-        1.0
-    };
+    // Canonical Mel excitation: Mel domain carries pure timbre at each note's normalized analysis
+    // level (100% decoupled from sibling notes' volume/P/scale). All linear amplitude factors
+    // (`1/scale`, post-vocoder `P` LUFS gain, `volume`) are applied in the post-vocoder waveform domain.
+    let phrase_scale = 1.0_f64;
 
     let sr = sample_rate as f64;
     let thop_sec = hop_size as f64 / sr;
@@ -343,8 +404,8 @@ pub fn build_spliced_phrase_mel_and_f0(
     let mut note_lin_buf = vec![0.0_f32; n_mels];
     let mut power_acc = vec![0.0_f64; n_mels];
 
-    // Temporary collection per frame: (entry_idx, src_pos, raw_weight)
-    let mut frame_hits: Vec<(usize, f64, f64)> = Vec::with_capacity(4);
+    // Temporary collection per frame: (entry_idx, src_pos_mel, src_pos_pit, raw_weight)
+    let mut frame_hits: Vec<(usize, f64, f64, f64)> = Vec::with_capacity(4);
 
     for f in 0..active_frames {
         let f_start_ms = f as f64 * thop_ms;
@@ -365,8 +426,12 @@ pub fn build_spliced_phrase_mel_and_f0(
                 );
                 let note_render_sec =
                     entry.slice.new_start_sec + (entry.slice.stp_ms + pos_ms) / 1000.0;
-                let src_pos = note_render_sec / thop_sec;
-                frame_hits.push((ei, src_pos, w_raw));
+                // `mel_render[j]` is centered at `(j + 0.5) * thop_sec`, whereas `pitch_render[j]`
+                // is sampled at `t_mel[j] = j * thop_sec`. Subtracting 0.5 aligns Mel frame centers
+                // with single-note mode, eliminating the systematic hop/2 (~5.8 ms) timing advance.
+                let src_pos_pit = note_render_sec / thop_sec;
+                let src_pos_mel = src_pos_pit - 0.5;
+                frame_hits.push((ei, src_pos_mel, src_pos_pit, w_raw));
                 raw_sum += w_raw;
             } else if sp.dur_ms < thop_ms && sp.end_ms > f_start_ms && sp.start_ms < f_end_ms {
                 let sample_t_ms = t_ms.clamp(sp.start_ms, sp.end_ms);
@@ -382,8 +447,9 @@ pub fn build_spliced_phrase_mel_and_f0(
                 ) * overlap_frac;
                 let note_render_sec =
                     entry.slice.new_start_sec + (entry.slice.stp_ms + pos_ms) / 1000.0;
-                let src_pos = note_render_sec / thop_sec;
-                frame_hits.push((ei, src_pos, w_raw));
+                let src_pos_pit = note_render_sec / thop_sec;
+                let src_pos_mel = src_pos_pit - 0.5;
+                frame_hits.push((ei, src_pos_mel, src_pos_pit, w_raw));
                 raw_sum += w_raw;
             }
         }
@@ -394,40 +460,89 @@ pub fn build_spliced_phrase_mel_and_f0(
 
         voiced_active[f] = true;
         power_acc.fill(0.0);
-        let mut pitch_sum = 0.0_f64;
-        let use_uniform = raw_sum <= 1e-9;
-        let inv_denom = if use_uniform {
-            1.0 / (frame_hits.len() as f64)
+
+        // When all raw weights vanish simultaneously (e.g. dual-zero envelope boundary), pick the
+        // nearest span center as a deterministic one-hot prior rather than jumping to 1/N uniform.
+        let zero_prior_ei = if raw_sum <= 1e-9 {
+            frame_hits
+                .iter()
+                .map(|&(ei, _, _, _)| {
+                    let sp = &layout.spans[entries[ei].span_idx];
+                    let mid = 0.5 * (sp.start_ms + sp.end_ms);
+                    (ei, (t_ms - mid).abs())
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(ei, _)| ei)
+        } else {
+            None
+        };
+        let inv_denom = if zero_prior_ei.is_some() {
+            1.0
         } else {
             1.0 / raw_sum
         };
 
-        for &(ei, src_pos, w_raw) in &frame_hits {
-            let w = if use_uniform {
-                inv_denom
-            } else {
-                w_raw * inv_denom
+        let mut min_p = f64::INFINITY;
+        let mut max_p = f64::NEG_INFINITY;
+        let mut hit_pitches: SmallPitchBuf = SmallPitchBuf::new();
+
+        for &(ei, src_pos_mel, src_pos_pit, w_raw) in &frame_hits {
+            let w = match zero_prior_ei {
+                Some(winner) => {
+                    if ei == winner {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                None => w_raw * inv_denom,
             };
             if w <= 1e-12 {
                 continue;
             }
             let entry = &entries[ei];
-            sample_mel_column(&entry.slice.mel_render, src_pos, &mut note_lin_buf);
-            let scaled_u = phrase_scale * entry.u_gain;
-            let coeff = w * scaled_u * scaled_u;
+            sample_mel_column(&entry.slice.mel_render, src_pos_mel, &mut note_lin_buf);
             for m in 0..n_mels {
                 let lin = note_lin_buf[m] as f64;
-                power_acc[m] += coeff * lin * lin;
+                power_acc[m] += w * lin * lin;
             }
-            pitch_sum += w * sample_pitch_at(&entry.slice.pitch_render, src_pos);
+            let p_k = sample_pitch_at(&entry.slice.pitch_render, src_pos_pit);
+            if p_k < min_p {
+                min_p = p_k;
+            }
+            if p_k > max_p {
+                max_p = p_k;
+            }
+            hit_pitches.push((w, p_k));
         }
+
+        // Sharpen overlap F0 handover (`w^4`) whenever overlapping notes diverge by > 50 cents
+        // (e.g. flat/per-note pitch jumps or vocal-fry jitter vs straight pitch), preventing slow
+        // unintended 60 ms glissandos while keeping global OpenUtau pitch curves (`<= 50 cents`) linear.
+        let sharpen_f0 = hit_pitches.len() > 1 && (max_p - min_p) > 0.5;
+        let pitch_val = if sharpen_f0 {
+            let mut wp_num = 0.0_f64;
+            let mut wp_den = 0.0_f64;
+            for (w, p_k) in hit_pitches.as_slice() {
+                let wp = w.powi(4);
+                wp_num += wp * p_k;
+                wp_den += wp;
+            }
+            if wp_den > 1e-18 {
+                wp_num / wp_den
+            } else {
+                hit_pitches.as_slice()[0].1
+            }
+        } else {
+            hit_pitches.as_slice().iter().map(|&(w, p)| w * p).sum()
+        };
 
         let dst_col = pad + f;
         for m in 0..n_mels {
             let amp = power_acc[m].max(0.0).sqrt().max(MIN_LINEAR_AMP as f64) as f32;
             mel_out[[m, dst_col]] = amp.ln();
         }
-        pitch_active[f] = pitch_sum;
+        pitch_active[f] = pitch_val;
     }
 
     // 2-frame spectral taper into true silent Rest gaps around voiced islands.
@@ -475,18 +590,17 @@ pub fn build_spliced_phrase_mel_and_f0(
     // Front PHRASE_PAD_FRAMES: pull real pre-onset Mel from first MelNote when available, else edge repeat.
     let head_entry = &entries[0];
     let head_span = &layout.spans[head_entry.span_idx];
-    let head_scaled_u = (phrase_scale * head_entry.u_gain).max(0.0);
     for p in 0..pad {
         let t_ms = 0.5 * thop_ms - ((pad - p) as f64) * thop_ms;
         if head_span.start_ms <= thop_ms {
             let pos_ms = t_ms - head_span.start_ms;
-            let src_pos = (head_entry.slice.new_start_sec
+            let src_pos_mel = (head_entry.slice.new_start_sec
                 + (head_entry.slice.stp_ms + pos_ms) / 1000.0)
-                / thop_sec;
-            sample_mel_column(&head_entry.slice.mel_render, src_pos, &mut note_lin_buf);
+                / thop_sec
+                - 0.5;
+            sample_mel_column(&head_entry.slice.mel_render, src_pos_mel, &mut note_lin_buf);
             for m in 0..n_mels {
-                let amp =
-                    ((note_lin_buf[m] as f64) * head_scaled_u).max(MIN_LINEAR_AMP as f64) as f32;
+                let amp = (note_lin_buf[m] as f64).max(MIN_LINEAR_AMP as f64) as f32;
                 mel_out[[m, p]] = amp.ln();
             }
         } else {
@@ -497,23 +611,29 @@ pub fn build_spliced_phrase_mel_and_f0(
         }
     }
 
-    // Tail PHRASE_PAD_FRAMES: pull real post-offset Mel from last MelNote when available, else edge repeat.
-    let tail_entry = entries.last().unwrap();
+    // Tail PHRASE_PAD_FRAMES: pull real post-offset Mel from the MelNote reaching latest `end_ms`.
+    let tail_entry = entries
+        .iter()
+        .max_by(|a, b| {
+            layout.spans[a.span_idx]
+                .end_ms
+                .total_cmp(&layout.spans[b.span_idx].end_ms)
+        })
+        .unwrap();
     let tail_span = &layout.spans[tail_entry.span_idx];
-    let tail_scaled_u = (phrase_scale * tail_entry.u_gain).max(0.0);
     for q in 0..pad {
         let f = active_frames + q;
         let dst_col = pad + f;
         let t_ms = (f as f64 + 0.5) * thop_ms;
         if tail_span.end_ms + thop_ms >= layout.total_duration_ms {
             let pos_ms = t_ms - tail_span.start_ms;
-            let src_pos = (tail_entry.slice.new_start_sec
+            let src_pos_mel = (tail_entry.slice.new_start_sec
                 + (tail_entry.slice.stp_ms + pos_ms) / 1000.0)
-                / thop_sec;
-            sample_mel_column(&tail_entry.slice.mel_render, src_pos, &mut note_lin_buf);
+                / thop_sec
+                - 0.5;
+            sample_mel_column(&tail_entry.slice.mel_render, src_pos_mel, &mut note_lin_buf);
             for m in 0..n_mels {
-                let amp =
-                    ((note_lin_buf[m] as f64) * tail_scaled_u).max(MIN_LINEAR_AMP as f64) as f32;
+                let amp = (note_lin_buf[m] as f64).max(MIN_LINEAR_AMP as f64) as f32;
                 mel_out[[m, dst_col]] = amp.ln();
             }
         } else {
@@ -689,12 +809,15 @@ mod tests {
             assert_abs_diff_eq!(val, log_v, epsilon = 1e-4);
         }
 
-        // At frame center t_ms within [240ms, 300ms], MIDI pitch linearly morphs between C4 (60) and C5 (72)
+        // At frame center t_ms within [240ms, 300ms], large 12-semitone jump uses sharpened w^4 handover
         let mid_frame = ((270.0 / 1000.0) * (sr as f64) / (hop as f64)).floor() as usize;
         let t_mid_ms = (mid_frame as f64 + 0.5) * (hop as f64) * 1000.0 / (sr as f64);
         let alpha = (t_mid_ms - 240.0) / 60.0;
+        let w1p = (1.0 - alpha).powi(4);
+        let w2p = alpha.powi(4);
+        let sharp_alpha = w2p / (w1p + w2p);
         let mid_hz = spliced.f0[PHRASE_PAD_FRAMES + mid_frame] as f64;
-        let expected_mid_hz = midi_to_hz(60.0 + 12.0 * alpha);
+        let expected_mid_hz = midi_to_hz(60.0 + 12.0 * sharp_alpha);
         assert!(
             (mid_hz - expected_mid_hz).abs() < 1e-3,
             "mid_hz={mid_hz}, expected={expected_mid_hz}"
@@ -738,8 +861,8 @@ mod tests {
         let layout = layout_phrase_timeline(&[PhraseTimelineItem::MelNote(slice)], sr);
         let spliced = build_spliced_phrase_mel_and_f0(&layout, n_mels, hop, sr).unwrap();
 
-        // u = 1/0.5 = 2.0 -> phrase_scale = 0.5, so Mel magnitude stays unscaled (-0.5 on real pre-context frame 7)
-        assert_abs_diff_eq!(spliced.phrase_scale, 0.5, epsilon = 1e-9);
+        // Canonical Mel excitation: phrase_scale is strictly 1.0 (no cross-note Mel darkening)
+        assert_abs_diff_eq!(spliced.phrase_scale, 1.0, epsilon = 1e-9);
         assert_abs_diff_eq!(
             spliced.mel[[0, PHRASE_PAD_FRAMES - 2]],
             -0.5,
@@ -773,5 +896,46 @@ mod tests {
             midi_to_hz(64.0),
             epsilon = 1e-2
         );
+    }
+
+    #[test]
+    fn mel_islands_separated_by_direct_audio_detect_per_island_head_and_tail() {
+        let sr = 44100u32;
+        let n_mels = 4usize;
+        let env0 = WavtoolEnvelope {
+            p3_ms: 40.0,
+            v4: 0.0,
+            ..WavtoolEnvelope::default()
+        };
+        let env1 = WavtoolEnvelope {
+            p2_ms: 40.0,
+            p3_ms: 40.0,
+            v1: 0.0,
+            v4: 0.0,
+            ovr_ms: 40.0,
+            ..WavtoolEnvelope::default()
+        };
+        let env2 = WavtoolEnvelope {
+            p2_ms: 40.0,
+            v1: 0.0,
+            ovr_ms: 40.0,
+            ..WavtoolEnvelope::default()
+        };
+        let s0 = make_constant_slice(n_mels, 60, -1.0, 60.0, 200.0, env0);
+        let s2 = make_constant_slice(n_mels, 60, -1.0, 64.0, 200.0, env2);
+        let layout = layout_phrase_timeline(
+            &[
+                PhraseTimelineItem::MelNote(s0),
+                PhraseTimelineItem::DirectAudio {
+                    dur_ms: 200.0,
+                    envelope: env1,
+                },
+                PhraseTimelineItem::MelNote(s2),
+            ],
+            sr,
+        );
+        let mel_indices = vec![0usize, 2usize];
+        assert_eq!(mel_island_head_tail(&layout, &mel_indices, 0), (true, true));
+        assert_eq!(mel_island_head_tail(&layout, &mel_indices, 2), (true, true));
     }
 }

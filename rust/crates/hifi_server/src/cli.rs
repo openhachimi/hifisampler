@@ -4,19 +4,21 @@ use std::path::PathBuf;
 pub const DEFAULT_PORT: u16 = 8574;
 pub const DEFAULT_MANAGED_IDLE_TIMEOUT: u64 = 600;
 
-/// Parsed CLI options for `hifiserver`.
+/// Parsed CLI options for `melos-server`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerCliArgs {
     pub register_only: bool,
     pub managed: bool,
     pub idle_timeout: Option<u64>,
     pub port: u16,
+    pub port_explicit: bool,
     pub host: String,
     pub config: Option<PathBuf>,
     pub parent_pid: Option<u32>,
 }
 
-/// Parse `hifiserver` CLI arguments with `MELOS_PORT` / `HIFISAMPLER_PORT` fallback (CLI `--port` wins).
+/// Parse `melos-server` CLI arguments with `MELOS_PORT` fallback (CLI `--port` wins).
+/// Never reads `HIFISAMPLER_PORT` so Melos and Hifisampler remain strictly isolated.
 pub fn parse_server_cli_args_from(
     argv: &[String],
     env_port: Option<&str>,
@@ -131,14 +133,16 @@ pub fn parse_server_cli_args_from(
         i += 1;
     }
 
-    let resolved_port = match port_raw {
-        Some(p) => p,
+    let (resolved_port, port_explicit) = match port_raw {
+        Some(p) => (p, true),
         None => {
             if let Some(raw) = env_port.map(str::trim).filter(|s| !s.is_empty()) {
-                raw.parse::<i64>()
-                    .map_err(|_| format!("Invalid HIFISAMPLER_PORT: {raw}"))?
+                let p = raw
+                    .parse::<i64>()
+                    .map_err(|_| format!("Invalid MELOS_PORT: {raw}"))?;
+                (p, true)
             } else {
-                DEFAULT_PORT as i64
+                (DEFAULT_PORT as i64, false)
             }
         }
     };
@@ -162,6 +166,7 @@ pub fn parse_server_cli_args_from(
         managed,
         idle_timeout,
         port: resolved_port as u16,
+        port_explicit,
         host,
         config,
         parent_pid,
@@ -170,13 +175,13 @@ pub fn parse_server_cli_args_from(
 
 pub fn parse_server_cli_args() -> Result<ServerCliArgs, String> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let env_port = ["MELOS_PORT", "HIFISAMPLER_PORT"]
-        .into_iter()
-        .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()));
+    let env_port = std::env::var("MELOS_PORT")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
     parse_server_cli_args_from(&argv, env_port.as_deref())
 }
 
-/// Apply `--managed` / `--idle-timeout` overrides in memory without writing `config.yaml`.
+/// Apply `--managed` / `--idle-timeout` overrides in memory without writing `melos-server.yaml`.
 pub fn apply_managed_runtime_config(
     cfg: &mut ServerConfig,
     managed: bool,
@@ -205,7 +210,7 @@ pub fn apply_managed_runtime_config(
 }
 
 fn version_text() -> String {
-    format!("hifiserver {}", env!("CARGO_PKG_VERSION"))
+    format!("melos-server {}", env!("CARGO_PKG_VERSION"))
 }
 
 fn help_text() -> String {
@@ -243,7 +248,7 @@ mod tests {
         assert_eq!(c.port, 9200);
 
         let ver = parse_server_cli_args_from(&["--version".into()], None).unwrap_err();
-        assert!(ver.starts_with("hifiserver "));
+        assert!(ver.starts_with("melos-server "));
     }
 
     #[test]

@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "HTTP inference server and synthesis orchestrator (hifiserver)"
+description = "HTTP inference server and synthesis orchestrator (melos-server)"
 
 [[bin]]
-name = "hifiserver"
+name = "melos-server"
 path = "src/main.rs"
 
 [dependencies]

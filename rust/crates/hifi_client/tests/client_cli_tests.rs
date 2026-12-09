@@ -2,7 +2,7 @@ use std::process::Command;
 use uuid::Uuid;
 
 fn client_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_hifisampler")
+    env!("CARGO_BIN_EXE_melos")
 }
 
 fn melos_bin() -> &'static str {
@@ -96,7 +96,8 @@ fn cli_succeeds_against_ephemeral_loopback_http_server() {
             "A4",
             "100",
         ])
-        .env("HIFISAMPLER_PORT", port.to_string())
+        .env("MELOS_PORT", port.to_string())
+        .env("HIFISAMPLER_PORT", "1")
         .output()
         .unwrap();
 
@@ -349,6 +350,104 @@ fn melos_and_wavtool_absolutize_relative_openutau_paths_against_client_cwd() {
     assert_eq!(norm_arr[4].as_str(), Some(""));
     assert_eq!(norm_arr[5].as_str(), Some("15"));
     assert_eq!(norm_arr[11].as_str(), Some("!120"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn standalone_wavtool_subprocess_supports_pcm24_float32_tpdf_and_dual_role_melos() {
+    use hifi_core::audio::{read_wav_raw, write_wav, AudioBuffer, DEFAULT_SAMPLE_RATE};
+
+    let tmp = std::env::temp_dir().join(format!("melos_wt_e2e_{}", Uuid::new_v4().simple()));
+    let out_dir = tmp.join("export");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let n0 = tmp.join("note0.wav");
+    let n1 = tmp.join("note1.wav");
+    let samples: Vec<f32> = (0..8820)
+        .map(|i| 0.55 * (2.0 * std::f32::consts::PI * 220.0 * (i as f32) / 44_100.0).sin())
+        .collect();
+    write_wav(
+        &n0,
+        &AudioBuffer::new(samples.clone(), DEFAULT_SAMPLE_RATE, 1),
+    )
+    .unwrap();
+    write_wav(&n1, &AudioBuffer::new(samples, DEFAULT_SAMPLE_RATE, 1)).unwrap();
+
+    // 1) 24-bit PCM + TPDF dither across 2 overlapping steps via real `melos-wavtool` subprocess
+    let out_24 = out_dir.join("master24.wav");
+    for (idx, (note, ovr, p2, p3)) in [(&n0, "0", "5", "40"), (&n1, "40", "40", "5")]
+        .into_iter()
+        .enumerate()
+    {
+        let res = Command::new(melos_wavtool_bin())
+            .env("MELOS_WAVTOOL_STANDALONE", "1")
+            .env("MELOS_WAVTOOL_FORMAT", "pcm24")
+            .env("MELOS_WAVTOOL_DITHER", "tpdf")
+            .args([
+                out_24.to_str().unwrap(),
+                note.to_str().unwrap(),
+                "0",
+                "480@240", // 250 ms
+                "0",
+                p2,
+                p3,
+                "0",
+                "100",
+                "100",
+                "0",
+                ovr,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(0),
+            "step {idx} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // Verify canonical 24-bit PCM RIFF header (`wFormatTag=1`, `wBitsPerSample=24`) and exact 460ms (20,286 samples)
+    let raw24 = std::fs::read(&out_24).unwrap();
+    assert_eq!(&raw24[0..4], b"RIFF");
+    assert_eq!(u16::from_le_bytes([raw24[20], raw24[21]]), 1);
+    assert_eq!(u16::from_le_bytes([raw24[34], raw24[35]]), 24);
+    let buf24 = read_wav_raw(&out_24).unwrap();
+    assert_eq!(buf24.samples.len(), 20_286);
+
+    // 2) Dual-role `melos` binary invoked with `MELOS_ROLE=wavtool` + `MELOS_WAVTOOL_FORMAT=float32`
+    let out_f32 = out_dir.join("master32f.wav");
+    let res_f32 = Command::new(melos_bin())
+        .env("MELOS_ROLE", "wavtool")
+        .env("MELOS_WAVTOOL_STANDALONE", "1")
+        .env("MELOS_WAVTOOL_FORMAT", "float32")
+        .env("MELOS_WAVTOOL_PHASE", "0")
+        .args([
+            out_f32.to_str().unwrap(),
+            n0.to_str().unwrap(),
+            "0",
+            "120.0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(res_f32.status.code(), Some(0));
+    let raw_f32 = std::fs::read(&out_f32).unwrap();
+    assert_eq!(u16::from_le_bytes([raw_f32[20], raw_f32[21]]), 3); // IEEE Float
+    assert_eq!(u16::from_le_bytes([raw_f32[34], raw_f32[35]]), 32);
+    assert_eq!(read_wav_raw(&out_f32).unwrap().samples.len(), 5292);
+
+    // Output directory must contain ONLY the two WAV files (zero sidecar clutter)
+    let mut names: Vec<String> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["master24.wav".to_string(), "master32f.wav".to_string()]
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

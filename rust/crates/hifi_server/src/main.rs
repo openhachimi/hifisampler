@@ -33,6 +33,12 @@ impl RealOnnxRunner {
             workers_hint: http_workers,
             ..SessionConfig::default()
         };
+        let hnsep_pref = cfg.hnsep_device_preference.unwrap_or(cfg.device_preference);
+        let hnsep_session_cfg = SessionConfig {
+            device: map_device_preference(hnsep_pref),
+            workers_hint: http_workers,
+            ..SessionConfig::default()
+        };
         let cpu_session_cfg = SessionConfig {
             device: OnnxDevicePreference::Cpu,
             ..session_cfg.clone()
@@ -86,7 +92,7 @@ impl RealOnnxRunner {
                 server_root,
                 &cfg.hnsep_model_path,
                 DEFAULT_HNSEP_ONNX_PATHS,
-                |p| HnsepSession::load_with_config(p, &session_cfg),
+                |p| HnsepSession::load_with_config(p, &hnsep_session_cfg),
             )?;
             if let Some(reason) = sep.fallback_reason() {
                 tracing::warn!("HN-SEP EP fallback: {reason}");

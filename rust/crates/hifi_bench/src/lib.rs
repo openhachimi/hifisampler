@@ -689,14 +689,14 @@ mod tests {
     }
 
     #[test]
-    fn hifibin_inspector_validates_saved_cache() {
+    fn melosbin_inspector_validates_saved_cache() {
         let dir = tempdir().unwrap();
-        let bin_path = dir.path().join("test_Hb100_Ht0_Hv100_g0.hifi.bin");
+        let bin_path = dir.path().join("test_Hb100_Ht0_Hv100_g0.melos.bin");
         let mel = Array2::<f32>::from_elem((128, 32), -2.5);
         save_cache(&bin_path, &mel, 0.75).unwrap();
 
         let summary = inspect_hifibin(&bin_path).unwrap();
-        assert_eq!(summary.magic, "HIFIBIN1");
+        assert_eq!(summary.magic, "MELOSBN1");
         assert_eq!(summary.version, 1);
         assert_eq!(summary.rows, 128);
         assert_eq!(summary.cols, 32);

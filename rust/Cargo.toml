@@ -5,9 +5,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
-authors = ["hifisampler team"]
+authors = ["melos contributors"]
 license = "Apache-2.0"
 
 [workspace.dependencies]
@@ -15,12 +15,10 @@ license = "Apache-2.0"
 hound = "3.5"
 
 # Binary serialization & endianness
-byteorder = "1.5"
 bytemuck = { version = "1.21", features = ["derive"] }
 
-# Multi-dimensional arrays & numpy interoperability
+# Multi-dimensional arrays
 ndarray = { version = "0.17", features = ["serde"] }
-ndarray-npy = { version = "0.10.0", features = ["npz"] }
 
 # Atomic temp file operations & tests
 tempfile = "3.17"

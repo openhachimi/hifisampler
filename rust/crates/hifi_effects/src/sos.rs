@@ -92,16 +92,16 @@ static BUTTER_SOS_CACHE: LazyLock<ButterSosCache> = LazyLock::new(|| Mutex::new(
 ///
 /// `norm_freq` is normalized to Nyquist (`0.0 < norm_freq < 1.0`, i.e., `cutoff_hz / (sr / 2)`).
 pub fn cached_butter_sos(order: usize, norm_freq: f64, band: ButterBand) -> Vec<SosSection> {
-    let clamped = norm_freq.clamp(1e-9, 1.0 - 1e-9);
+    let clamped = norm_freq.clamp(1e-4, 1.0 - 1e-6);
     let key = (order, clamped.to_bits(), band);
     {
-        let cache = BUTTER_SOS_CACHE.lock().unwrap();
+        let cache = BUTTER_SOS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sos) = cache.get(&key) {
             return sos.clone();
         }
     }
     let sos = butter_sos(order, clamped, band);
-    let mut cache = BUTTER_SOS_CACHE.lock().unwrap();
+    let mut cache = BUTTER_SOS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= 128 {
         cache.clear();
     }

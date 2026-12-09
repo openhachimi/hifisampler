@@ -9,6 +9,10 @@ use thiserror::Error;
 /// Maximum run-length repeat count allowed when decoding `#<count>` in UTAU pitch strings.
 pub const MAX_PITCH_RLE_COUNT: usize = 131_072;
 
+/// Maximum cumulative pitchbend points allowed across an entire decoded UTAU pitch string
+/// (~22 minutes at 5-tick 120 BPM resolution), preventing chained `#131072##131072#` OOM bombs.
+pub const MAX_PITCH_TOTAL_POINTS: usize = 262_144;
+
 /// All supported UTAU flags ordered longest-match-first for deterministic scanning.
 pub const ALL_FLAGS: [&str; 26] = [
     "fe", "fl", "fo", "fv", "fp", "ve", "vo", "Hv", "Hb", "Ht", "Ho", "Hr", "He", "HG", "g", "t",
@@ -98,16 +102,25 @@ pub fn pitch_string_to_cents(x: &str) -> Result<Vec<i32>, UtauError> {
     let mut i = 0;
     while i < parts.len() {
         let pitch_str = parts[i];
-        res.extend(to_int12_stream(pitch_str)?);
+        let stream = to_int12_stream(pitch_str)?;
+        let room = MAX_PITCH_TOTAL_POINTS.saturating_sub(res.len());
+        if room == 0 {
+            break;
+        }
+        res.extend(stream.into_iter().take(room));
         if i + 1 < parts.len() {
             let rle = parts[i + 1];
             if !res.is_empty() && !rle.is_empty() && rle.bytes().all(|b| b.is_ascii_digit()) {
+                let rem = MAX_PITCH_TOTAL_POINTS.saturating_sub(res.len());
                 let rle_cnt = rle
                     .parse::<usize>()
                     .unwrap_or(MAX_PITCH_RLE_COUNT)
-                    .min(MAX_PITCH_RLE_COUNT);
-                if let Some(&last) = res.last() {
-                    res.resize(res.len() + rle_cnt, last);
+                    .min(MAX_PITCH_RLE_COUNT)
+                    .min(rem);
+                if rle_cnt > 0 {
+                    if let Some(&last) = res.last() {
+                        res.resize(res.len() + rle_cnt, last);
+                    }
                 }
             }
         }
@@ -124,7 +137,7 @@ pub fn pitch_string_to_cents(x: &str) -> Result<Vec<i32>, UtauError> {
 
 fn note_semitone_offset(note: &str) -> Option<i32> {
     match note {
-        "C" => Some(0),
+        "C" | "B#" => Some(0),
         "C#" | "Db" => Some(1),
         "D" => Some(2),
         "D#" | "Eb" => Some(3),
@@ -136,7 +149,6 @@ fn note_semitone_offset(note: &str) -> Option<i32> {
         "A" => Some(9),
         "A#" | "Bb" => Some(10),
         "B" | "Cb" => Some(11),
-        "B#" => Some(0),
         _ => None,
     }
 }
@@ -185,7 +197,11 @@ pub fn note_to_midi(x: &str) -> Result<i32, UtauError> {
         .parse::<i32>()
         .map_err(|_| UtauError::InvalidMidiNote(x.to_string()))?;
 
-    Ok((octave + 1) * 12 + semitone)
+    octave
+        .checked_add(1)
+        .and_then(|o| o.checked_mul(12))
+        .and_then(|base| base.checked_add(semitone))
+        .ok_or_else(|| UtauError::InvalidMidiNote(x.to_string()))
 }
 
 /// Converts a MIDI note number to Hertz using equal temperament (`A4 = 69 = 440.0 Hz`).
@@ -383,12 +399,14 @@ impl UtauFlags {
         }
     }
 
-    /// Loudness normalization `P` flag:
+    /// Loudness normalization `P` flag (clamped to `0..=100`):
     /// - Absent -> `None`
     /// - Valueless `"P"` -> `Some(100)`
-    /// - `"P<v>"` -> `Some(v)` (`P0` yields `Some(0)`, which callers treat as skipping norm)
+    /// - `"P<v>"` -> `Some(v.clamp(0, 100))` (`P0` yields `Some(0)`, which callers treat as skipping norm)
     pub fn p_strength(&self) -> Option<i32> {
-        self.raw.get("P").map(|opt| opt.unwrap_or(100))
+        self.raw
+            .get("P")
+            .map(|opt| opt.unwrap_or(100).clamp(0, 100))
     }
 
     /// Builds the exact normalized feature cache suffix matching `backend/resampler.py`:
@@ -416,9 +434,9 @@ impl UtauFlags {
         parts.join("_")
     }
 
-    /// Builds the exact `.hifi.bin` filename for a source WAV stem (e.g. `"note_Hb100_Ht0_Hv100_g0.hifi.bin"`).
+    /// Builds the exact `.melos.bin` filename for a source WAV stem (e.g. `"note_Hb100_Ht0_Hv100_g0.melos.bin"`).
     pub fn feature_cache_filename(&self, stem: &str) -> String {
-        format!("{stem}_{}.hifi.bin", self.feature_cache_suffix())
+        format!("{stem}_{}.melos.bin", self.feature_cache_suffix())
     }
 }
 

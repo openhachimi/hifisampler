@@ -171,3 +171,83 @@ pub fn apply_hg_growl(audio: &[f32], sample_rate: u32, hg: i32) -> Vec<f32> {
     let hg_clamped = hg.clamp(0, 100) as f64;
     growl(audio, sample_rate, hg_clamped / 100.0)
 }
+
+/// Applies continuous phrase-wide `HG` growl with a single uninterrupted 80 Hz square LFO phase
+/// and sample-varying `strength_curve` (`0.0..=1.0`, i.e. `sum w_k * hg_k / 100.0`).
+///
+/// Eliminates span-boundary IIR cold-start transients and `1.4..2.8 kHz` comb-filtering flanging
+/// that would occur when mixing overlapping notes with restarted LFO phases.
+pub fn apply_hg_growl_curve(audio: &[f32], sample_rate: u32, strength_curve: &[f32]) -> Vec<f32> {
+    let n_samples = audio.len();
+    if n_samples == 0
+        || sample_rate == 0
+        || strength_curve.len() < n_samples
+        || !strength_curve[..n_samples].iter().any(|&s| s > 1e-4)
+    {
+        return audio.to_vec();
+    }
+
+    let (band, mut complement) = highpass_split(audio, sample_rate, DEFAULT_GROWL_CUTOFF_HZ);
+    let lfo = square_lfo(n_samples, sample_rate, DEFAULT_GROWL_FREQ_HZ);
+
+    // Full-scale unit drift (for strength = 1.0), scaled locally by smooth half_diff(strength[n])
+    let lfo0 = lfo[0] as f64;
+    let sum_lfo: f64 = lfo.iter().map(|&v| v as f64).sum();
+    let mean_lfo = sum_lfo / (n_samples as f64);
+
+    let mut unit_drift = Vec::with_capacity(n_samples);
+    let mut cumsum = 0.0_f64;
+    for (n, &lv) in lfo.iter().enumerate() {
+        cumsum += lv as f64;
+        let mut d = cumsum - lfo0;
+        if mean_lfo != 0.0 {
+            d -= (n as f64) * mean_lfo;
+        }
+        unit_drift.push(d);
+    }
+    if n_samples > 100 {
+        let hp_norm = round_6((HP_CUTOFF_HZ / (sample_rate as f64 / 2.0)).clamp(1e-4, 0.99));
+        let sos2 = cached_butter_sos(2, hp_norm, ButterBand::Highpass);
+        unit_drift = sosfilt(&sos2, &unit_drift, None);
+    }
+
+    let max_idx = (n_samples - 1) as f64;
+    let mut active_orig_sq = 0.0_f64;
+    let mut active_mod_sq = 0.0_f64;
+    let mut modulated = Vec::with_capacity(n_samples);
+
+    for (n, &ud) in unit_drift.iter().enumerate() {
+        let s = (strength_curve[n] as f64).clamp(0.0, 1.0);
+        if s <= 1e-5 {
+            modulated.push(band[n]);
+            continue;
+        }
+        let exp_arg = s * MAX_VIBRATO_CENTS / 1200.0;
+        let half_diff = 0.5 * (exp_arg.exp2() - (-exp_arg).exp2());
+        let d = ud * half_diff;
+        let idx = (n as f64 + d).clamp(0.0, max_idx);
+        let i0 = idx as usize;
+        let frac = (idx - i0 as f64) as f32;
+        let i1 = (i0 + 1).min(n_samples - 1);
+        let m = band[i0] + (band[i1] - band[i0]) * frac;
+        active_orig_sq += (band[n] as f64) * (band[n] as f64) * s;
+        active_mod_sq += (m as f64) * (m as f64) * s;
+        modulated.push(m);
+    }
+
+    if active_mod_sq > 1e-18 {
+        let rms_comp = ((active_orig_sq / active_mod_sq).sqrt()).clamp(0.5, 2.0) as f32;
+        for (n, m) in modulated.iter_mut().enumerate() {
+            let w = strength_curve[n].clamp(0.0, 1.0);
+            if w > 1e-5 {
+                let comp = 1.0 + w * (rms_comp - 1.0);
+                *m *= comp;
+            }
+        }
+    }
+
+    for (c, &m) in complement.iter_mut().zip(modulated.iter()) {
+        *c += m;
+    }
+    complement
+}

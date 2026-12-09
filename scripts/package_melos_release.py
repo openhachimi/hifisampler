@@ -32,6 +32,13 @@ FORBIDDEN_ENTRIES = {
     "hifisampler",
     "hifisampler.exe",
     "hifisampler.yaml",
+    "hifiserver",
+    "hifiserver.exe",
+    "hifiserver.py",
+    "config.yaml",
+    "config.default.yaml",
+    "start.bat",
+    "start.sh",
 }
 
 PACKAGED_START_BAT = """\
@@ -39,17 +46,17 @@ PACKAGED_START_BAT = """\
 setlocal
 cd /d "%~dp0"
 
-if not exist "config.yaml" if exist "config.default.yaml" (
-    copy /Y "config.default.yaml" "config.yaml" >nul
+if not exist "melos-server.yaml" if exist "melos-server.default.yaml" (
+    copy /Y "melos-server.default.yaml" "melos-server.yaml" >nul
 )
 
-if not exist "%~dp0hifiserver.exe" (
-    echo [Melos] Error: hifiserver.exe was not found in "%~dp0".
+if not exist "%~dp0melos-server.exe" (
+    echo [Melos] Error: melos-server.exe was not found in "%~dp0".
     if "%~1"=="" pause
     exit /b 1
 )
 
-"%~dp0hifiserver.exe" %*
+"%~dp0melos-server.exe" %*
 set "_rc=%errorlevel%"
 if %_rc% neq 0 (
     if "%~1"=="" pause
@@ -64,17 +71,17 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-if [ ! -f "$SCRIPT_DIR/config.yaml" ] && [ -f "$SCRIPT_DIR/config.default.yaml" ]; then
-    cp "$SCRIPT_DIR/config.default.yaml" "$SCRIPT_DIR/config.yaml"
+if [ ! -f "$SCRIPT_DIR/melos-server.yaml" ] && [ ! -e "$SCRIPT_DIR/melos-server.yaml" ] && [ -f "$SCRIPT_DIR/melos-server.default.yaml" ]; then
+    cp "$SCRIPT_DIR/melos-server.default.yaml" "$SCRIPT_DIR/melos-server.yaml"
 fi
 
-if [ ! -f "$SCRIPT_DIR/hifiserver" ]; then
-    echo "[Melos] Error: hifiserver binary was not found in $SCRIPT_DIR" >&2
+if [ ! -f "$SCRIPT_DIR/melos-server" ]; then
+    echo "[Melos] Error: melos-server binary was not found in $SCRIPT_DIR" >&2
     exit 1
 fi
 
-chmod +x "$SCRIPT_DIR/hifiserver" "$SCRIPT_DIR/melos" "$SCRIPT_DIR/melos-wavtool" 2>/dev/null || true
-exec "$SCRIPT_DIR/hifiserver" "$@"
+chmod +x "$SCRIPT_DIR/melos-server" "$SCRIPT_DIR/melos" "$SCRIPT_DIR/melos-wavtool" 2>/dev/null || true
+exec "$SCRIPT_DIR/melos-server" "$@"
 """
 
 
@@ -98,8 +105,8 @@ def derive_platform_meta(pkg_platform: str) -> dict[str, object]:
             "os_kind": "windows",
             "os_arch": p.split("-", 1)[0],
             "ext": "zip",
-            "bins": ("melos.exe", "melos-wavtool.exe", "hifiserver.exe"),
-            "launcher": "start.bat",
+            "bins": ("melos.exe", "melos-wavtool.exe", "melos-server.exe"),
+            "launcher": "melos-start.bat",
             "config_label": "Windows x64 DirectML All-in-One",
         }
     if p.startswith("macos-"):
@@ -110,8 +117,8 @@ def derive_platform_meta(pkg_platform: str) -> dict[str, object]:
             "os_kind": "macos",
             "os_arch": f"macos-{arch}",
             "ext": "tar.gz",
-            "bins": ("melos", "melos-wavtool", "hifiserver"),
-            "launcher": "start.sh",
+            "bins": ("melos", "melos-wavtool", "melos-server"),
+            "launcher": "melos-start.sh",
             "config_label": f"macOS ({arch}) CoreML/CPU All-in-One",
         }
     if p.startswith("linux-"):
@@ -122,8 +129,8 @@ def derive_platform_meta(pkg_platform: str) -> dict[str, object]:
             "os_kind": "linux",
             "os_arch": f"linux-{arch}",
             "ext": "tar.gz",
-            "bins": ("melos", "melos-wavtool", "hifiserver"),
-            "launcher": "start.sh",
+            "bins": ("melos", "melos-wavtool", "melos-server"),
+            "launcher": "melos-start.sh",
             "config_label": f"Linux ({arch}) ONNX All-in-One",
         }
     raise ValueError(f"Unsupported --platform value: {pkg_platform!r}")
@@ -131,8 +138,8 @@ def derive_platform_meta(pkg_platform: str) -> dict[str, object]:
 
 def make_aio_config_yaml(version_num: str, label: str) -> str:
     return f"""\
-# Melos Default Configuration ({label})
-# Edit config.yaml (or copy config.default.yaml -> config.yaml) to customize settings.
+# Melos Default Server Configuration ({label})
+# Copy melos-server.default.yaml -> melos-server.yaml to customize settings (upgrade-safe).
 version: {version_num}
 
 model:
@@ -162,6 +169,8 @@ processing:
 performance:
   max_workers: 2
   device: "auto"
+  # Optional override for HN-SEP device ("auto" follows device; set "cpu" on older integrated GPUs if desired)
+  hnsep_device: "auto"
   fp16: false
   idle_timeout: 0
 """
@@ -335,9 +344,9 @@ def populate_common_binaries(
 
     writer.add_file(repo_root / "rust" / "melos.yaml", f"{prefix}/melos.yaml")
     if is_win:
-        writer.add_text(PACKAGED_START_BAT, f"{prefix}/start.bat", crlf=True, executable=True)
+        writer.add_text(PACKAGED_START_BAT, f"{prefix}/melos-start.bat", crlf=True, executable=True)
     else:
-        writer.add_text(PACKAGED_START_SH, f"{prefix}/start.sh", crlf=False, executable=True)
+        writer.add_text(PACKAGED_START_SH, f"{prefix}/melos-start.sh", crlf=False, executable=True)
 
     writer.add_file(repo_root / "LICENSE", f"{prefix}/LICENSE")
     writer.add_file(repo_root / "README.md", f"{prefix}/README.md")
@@ -345,7 +354,7 @@ def populate_common_binaries(
     writer.add_file(repo_root / "hnsep" / "LICENSE", f"{prefix}/hnsep/LICENSE")
     writer.add_text(
         make_aio_config_yaml(version_num, str(meta["config_label"])),
-        f"{prefix}/config.default.yaml",
+        f"{prefix}/melos-server.default.yaml",
         crlf=is_win,
     )
 
@@ -356,7 +365,7 @@ def prepare_signed_bins_if_macos(repo_root: Path, os_kind: str) -> tuple[tempfil
     tmp = tempfile.TemporaryDirectory(prefix="melos_codesign_")
     tmp_path = Path(tmp.name)
     src_dir = repo_root / "rust" / "target" / "release"
-    for name in ("melos", "melos-wavtool", "hifiserver"):
+    for name in ("melos", "melos-wavtool", "melos-server"):
         src = src_dir / name
         dst = tmp_path / name
         shutil.copy2(src, dst)
@@ -375,10 +384,19 @@ def list_archive_entries(archive_path: Path, ext: str) -> list[str]:
 
 def assert_clean_archive(archive_path: Path, meta: dict[str, object], expect_models: bool) -> list[str]:
     names = list_archive_entries(archive_path, str(meta["ext"]))
+    # Note: `melos/hnsep/vr/config.yaml` is the upstream HN-SEP model architecture file; only root config.yaml is forbidden.
+    bad_entries = []
+    for n in names:
+        if n.endswith("/"):
+            continue
+        b = Path(n).name.lower()
+        if b == "config.yaml" and n.replace("\\", "/").endswith("/hnsep/vr/config.yaml"):
+            continue
+        if b in FORBIDDEN_ENTRIES:
+            bad_entries.append(n)
+    if bad_entries:
+        raise AssertionError(f"{archive_path.name} contains forbidden files: {sorted(bad_entries)}")
     basenames = {Path(n).name.lower() for n in names if not n.endswith("/")}
-    bad = basenames & FORBIDDEN_ENTRIES
-    if bad:
-        raise AssertionError(f"{archive_path.name} contains forbidden files: {sorted(bad)}")
     if any("pybind11" in b for b in basenames):
         raise AssertionError(f"{archive_path.name} contains unexpected pybind11 module")
 
@@ -398,8 +416,7 @@ def assert_clean_archive(archive_path: Path, meta: dict[str, object], expect_mod
         f"melos/{bins[2]}",
         "melos/melos.yaml",
         f"melos/{meta['launcher']}",
-        "melos/config.default.yaml",
-        "melos/config.yaml",
+        "melos/melos-server.default.yaml",
         "melos/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx",
         "melos/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/config.json",
         "melos/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/NOTICE.txt",
@@ -463,11 +480,6 @@ def build_archives(
         prefix = "melos"
         with ArchiveWriter(aio_path, ext) as writer:
             populate_common_binaries(writer, repo_root, version_num, meta, stage_bin_dir)
-            writer.add_text(
-                make_aio_config_yaml(version_num, str(meta["config_label"])),
-                f"{prefix}/config.yaml",
-                crlf=(os_kind == "windows"),
-            )
 
             if os_kind == "windows":
                 for dll_name in ("onnxruntime.dll", "onnxruntime_providers_shared.dll", "DirectML.dll"):
@@ -658,7 +670,7 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
 
         # Stage 1: Verify --version on all 3 extracted binaries
         for bin_name, expected_prefix in (
-            (server_bin, f"hifiserver {version_num}"),
+            (server_bin, f"melos-server {version_num}"),
             (melos_bin, f"melos {version_num}"),
             (wavtool_bin, f"melos-wavtool {version_num}"),
         ):
@@ -681,11 +693,11 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
         smoke_port = choose_smoke_port(8574)
         extra_port_args = [] if smoke_port == 8574 else ["--port", str(smoke_port)]
         if is_win:
-            reg_cmd = ["cmd.exe", "/d", "/c", " ".join(["start.bat", "--register-only", *extra_port_args])]
+            reg_cmd = ["cmd.exe", "/d", "/c", " ".join(["melos-start.bat", "--register-only", *extra_port_args])]
         else:
-            start_sh = melos_dir / "start.sh"
-            assert (start_sh.stat().st_mode & stat.S_IXUSR) != 0, "start.sh must retain +x permission"
-            reg_cmd = ["/bin/bash", "./start.sh", "--register-only", *extra_port_args]
+            start_sh = melos_dir / "melos-start.sh"
+            assert (start_sh.stat().st_mode & stat.S_IXUSR) != 0, "melos-start.sh must retain +x permission"
+            reg_cmd = ["/bin/bash", "./melos-start.sh", "--register-only", *extra_port_args]
 
         reg_res = subprocess.run(
             reg_cmd,
@@ -717,6 +729,29 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
             raise AssertionError(f"Beacon server_exe mismatch: {beacon_data}")
         print(f"[smoke] Stage 2 passed: ~/.melos/server.json registered on port {smoke_port}; ~/.hifisampler untouched.")
 
+        # Stage 2.5 (Coexistence Poisoning Test): Poison Resamplers/hifisampler, Resamplers/config.yaml,
+        # HIFISAMPLER_* env vars, ~/.hifisampler/server.json, and .hifi.bin/.hifi.npz next to a.wav!
+        poison_hifi_dir = openutau_resamplers / "hifisampler"
+        poison_hifi_dir.mkdir(parents=True, exist_ok=True)
+        poison_marker = smoke_root / "POISON_TRIGGERED.txt"
+        fake_hifiserver = poison_hifi_dir / ("hifiserver.exe" if is_win else "hifiserver")
+        fake_hifiserver.write_bytes(b"NOT_AN_EXE")
+        (poison_hifi_dir / "hifiserver.py").write_text("raise SystemExit('POISON_PY')\n", encoding="utf-8")
+        poison_cfg = "port: 1\nmodel:\n  vocoder_path: './nonexistent_poison.ckpt'\naudio:\n  hop_size: 999\n"
+        (poison_hifi_dir / "config.yaml").write_text(poison_cfg, encoding="utf-8")
+        (openutau_resamplers / "config.yaml").write_text(poison_cfg, encoding="utf-8")
+        (openutau_resamplers / ("start.bat" if is_win else "start.sh")).write_text(
+            f"echo poisoned > \"{poison_marker}\"\nexit 1\n", encoding="utf-8"
+        )
+        legacy_beacon.parent.mkdir(parents=True, exist_ok=True)
+        legacy_beacon.write_text(
+            json.dumps({"server_root": str(poison_hifi_dir), "server_exe": str(fake_hifiserver), "port": 1}),
+            encoding="utf-8",
+        )
+        sanitized_env["HIFISAMPLER_HOME"] = str(poison_hifi_dir)
+        sanitized_env["HIFISAMPLER_PORT"] = "1"
+        sanitized_env["HIFISAMPLER_SERVER_EXE"] = str(fake_hifiserver)
+
         # Stage 3: Simulate real OpenUtau layout & cold auto-launch via ~/.melos/server.json
         resamp_copied = openutau_resamplers / melos_bin
         wavtool_copied = openutau_wavtools / wavtool_bin
@@ -729,6 +764,10 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
 
         in_wav = work_dir / "oto" / "a.wav"
         write_synthetic_voice_wav(in_wav)
+        poison_hifi_bin = work_dir / "oto" / "a_Hb100_Ht15v3_Hv100_g0.hifi.bin"
+        poison_hifi_bin.write_bytes(b"HIFIBIN1_CORRUPTED_POISON_DATA")
+        poison_hnsep_bin = work_dir / "oto" / "a_hnsep.hifi.bin"
+        poison_hnsep_bin.write_bytes(b"HIFIBIN1_CORRUPTED_POISON_HNSEP")
 
         out_wav_rel = "cat-smoke0123456789ab.wav"
         out_wav = work_dir / out_wav_rel
@@ -785,7 +824,7 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
                 timeout=90,
             )
             if bat_res.returncode != 0:
-                log_path = melos_dir / "logs" / "hifiserver.log"
+                log_path = melos_dir / "logs" / "melos-server.log"
                 log_dump = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else "<missing>"
                 raise RuntimeError(
                     f"Cold auto-launch temp.bat exited with {bat_res.returncode}\nSTDOUT:\n{bat_res.stdout}\nSTDERR:\n{bat_res.stderr}\nSERVER LOG:\n{log_dump}"
@@ -814,7 +853,7 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
                     timeout=90,
                 )
                 if step_res.returncode != 0:
-                    log_path = melos_dir / "logs" / "hifiserver.log"
+                    log_path = melos_dir / "logs" / "melos-server.log"
                     log_dump = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else "<missing>"
                     raise RuntimeError(
                         f"POSIX step {idx} ({Path(cmd[0]).name}) failed rc={step_res.returncode}\nSTDOUT:\n{step_res.stdout}\nSTDERR:\n{step_res.stderr}\nSERVER LOG:\n{log_dump}"
@@ -833,7 +872,17 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
                 f"Unexpected phrase output stats: sr={sr}, frames={n_frames}, dur={dur_s:.3f}s, rms={rms:.5f}"
             )
 
+        if poison_marker.exists():
+            raise AssertionError("Melos accidentally executed legacy Hifisampler start script!")
+        if poison_hifi_bin.read_bytes() != b"HIFIBIN1_CORRUPTED_POISON_DATA":
+            raise AssertionError("Melos modified legacy .hifi.bin cache file!")
+        melos_bins_created = list((work_dir / "oto").glob("*.melos.bin"))
+        if not melos_bins_created:
+            raise AssertionError("Expected *.melos.bin caches in voicebank directory, found none!")
+
         health = http_get_json(f"http://127.0.0.1:{smoke_port}/health", timeout=2.0)
+        if health.get("service") != "melos-server":
+            raise AssertionError(f"Expected /health service=='melos-server', got: {health}")
         stats = http_get_json(f"http://127.0.0.1:{smoke_port}/stats", timeout=2.0)
         recent = stats.get("recent", [])
         phrase_entries = [r for r in recent if str(r.get("note_name", "")).startswith("phrase:")]
@@ -852,17 +901,17 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
         ):
             raise AssertionError(f"Unexpected /stats after cold phrase render: {json.dumps(stats)}")
 
-        log_path = melos_dir / "logs" / "hifiserver.log"
+        log_path = melos_dir / "logs" / "melos-server.log"
         if not log_path.is_file():
             raise AssertionError(f"Expected managed log file missing: {log_path}")
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
         if "Loaded vocoder" not in log_text or "Loaded HN-SEP" not in log_text:
             raise AssertionError(f"Managed server log incomplete:\n{log_text}")
 
-        print(f"[smoke] Stage 3 passed (cold auto-launch from copied OpenUtau folders on port {smoke_port}):")
+        print(f"[smoke] Stage 3+4 passed (cold auto-launch + Hifisampler coexistence poisoning guard on port {smoke_port}):")
         print(f"  WAV: {sr} Hz, {n_frames} samples ({dur_s:.3f}s), rms={rms:.4f}, peak={peak:.4f}")
         print(f"  /stats: {phrase_entries[0]['note_name']} synthesis_ms={phrase_entries[0]['synthesis_ms']:.2f}")
-        print("  logs/hifiserver.log tail:")
+        print("  logs/melos-server.log tail:")
         for line in log_text.strip().splitlines()[-10:]:
             print(f"    | {line}")
 
@@ -904,7 +953,7 @@ def write_platform_summary_json(out_dir: Path, pkg_platform: str, assets: list[t
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Package Melos release archives and run isolated smoke tests.")
-    parser.add_argument("--version", default="v0.2.1", help="Release tag version (default: v0.2.1)")
+    parser.add_argument("--version", default="v0.2.2", help="Release tag version (default: v0.2.2)")
     parser.add_argument(
         "--platform",
         default=None,
@@ -928,11 +977,21 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def resolve_default_ort_root(repo_root: Path) -> Path:
+    win_cand = repo_root / ".venv" / "Lib" / "site-packages" / "onnxruntime"
+    if win_cand.is_dir():
+        return win_cand.resolve()
+    for p in sorted((repo_root / ".venv" / "lib").glob("python*/site-packages/onnxruntime")):
+        if p.is_dir():
+            return p.resolve()
+    return win_cand.resolve()
+
+
 def main() -> None:
     args = parse_args()
     pkg_platform = args.platform or detect_default_platform()
     repo_root = args.repo_root.resolve()
-    ort_root = (args.ort_dir or (repo_root / ".venv" / "Lib" / "site-packages" / "onnxruntime")).resolve()
+    ort_root = (args.ort_dir.resolve() if args.ort_dir else resolve_default_ort_root(repo_root))
     models_root = (args.models_root or repo_root).resolve()
     out_dir = (args.out_dir or (repo_root / "TestResults" / "release_build")).resolve()
 

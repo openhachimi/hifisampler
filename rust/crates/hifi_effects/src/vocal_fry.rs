@@ -118,7 +118,9 @@ pub fn slaney_mel_filterbank(
 
 fn get_hanning_kernel(win: usize) -> Vec<f64> {
     {
-        let cache = HANNING_KERNEL_CACHE.lock().unwrap();
+        let cache = HANNING_KERNEL_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(k) = cache.get(&win) {
             return k.clone();
         }
@@ -137,7 +139,9 @@ fn get_hanning_kernel(win: usize) -> Vec<f64> {
             *v /= sum;
         }
     }
-    let mut cache = HANNING_KERNEL_CACHE.lock().unwrap();
+    let mut cache = HANNING_KERNEL_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if cache.len() >= 64 {
         cache.clear();
     }
@@ -153,7 +157,7 @@ fn get_mel_fry_profiles(
 ) -> MelFryProfile {
     let key = (sr, n_fft, n_mels, fmin.to_bits(), fmax.to_bits());
     {
-        let cache = MEL_PROFILE_CACHE.lock().unwrap();
+        let cache = MEL_PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = cache.get(&key) {
             return p.clone();
         }
@@ -203,7 +207,7 @@ fn get_mel_fry_profiles(
         high_fric_bins,
         lf_fry_mel_tilt,
     };
-    let mut cache = MEL_PROFILE_CACHE.lock().unwrap();
+    let mut cache = MEL_PROFILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= 32 {
         cache.clear();
     }
@@ -770,7 +774,10 @@ pub(crate) fn prepare_vocal_fry_deterministic(
 
     let seed = ((input.base_pitch_midi * 100.0).round() as i64)
         .wrapping_mul(1_000_003)
-        .wrapping_add((pb_in.len() as i64).wrapping_mul(9176)) as u32;
+        .wrapping_add((pb_in.len() as i64).wrapping_mul(9176))
+        .wrapping_add(((input.new_start * 1000.0).round() as i64).wrapping_mul(65_537))
+        .wrapping_add(((input.new_end * 1000.0).round() as i64).wrapping_mul(257))
+        .wrapping_add((n_frames as i64).wrapping_mul(131)) as u32;
 
     let profile = get_mel_fry_profiles(
         input.sr,
@@ -1372,7 +1379,12 @@ mod tests {
         };
         let prep = prepare_vocal_fry_deterministic(&input).expect("should detect basin");
         let res = finalize_vocal_fry_excitation(&input, prep, false);
-        assert_eq!(res.seed, 2106217256);
+        assert_eq!(res.seed, 2106466489);
+        let mut shifted_input = input;
+        shifted_input.new_start = 0.05;
+        let prep_shifted =
+            prepare_vocal_fry_deterministic(&shifted_input).expect("should detect basin");
+        assert_ne!(prep_shifted.seed, res.seed);
         let min_f0 = res.f0_mod.iter().copied().fold(f32::INFINITY, f32::min);
         assert!((27.0..=36.0).contains(&min_f0), "min_f0={min_f0}");
     }

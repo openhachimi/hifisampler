@@ -99,12 +99,21 @@ impl OrtRuntime {
             }
         };
 
+        const MIN_SUPPORTED_ORT_API_VERSION: u32 = 14;
         let target_api_version = parse_ort_api_version(&version_string);
+        if let Some(parsed) = target_api_version {
+            if parsed < MIN_SUPPORTED_ORT_API_VERSION {
+                return Err(OnnxError::UnsupportedApiVersion {
+                    requested: MIN_SUPPORTED_ORT_API_VERSION,
+                    version_string,
+                });
+            }
+        }
         let mut api_versions = Vec::new();
         if let Some(parsed) = target_api_version {
-            api_versions.push(parsed.clamp(8, 24));
+            api_versions.push(parsed.clamp(MIN_SUPPORTED_ORT_API_VERSION, 24));
         }
-        for v in [24u32, 22, 20, 18, 17, 16, 14, 12, 11, 10, 8] {
+        for v in [24u32, 22, 20, 18, 17, 16, MIN_SUPPORTED_ORT_API_VERSION] {
             if target_api_version.is_none_or(|p| v <= p) && !api_versions.contains(&v) {
                 api_versions.push(v);
             }
@@ -121,9 +130,9 @@ impl OrtRuntime {
             }
         }
 
-        if chosen_table.is_null() {
+        if chosen_table.is_null() || chosen_version < MIN_SUPPORTED_ORT_API_VERSION {
             return Err(OnnxError::UnsupportedApiVersion {
-                requested: target_api_version.unwrap_or(14),
+                requested: target_api_version.unwrap_or(MIN_SUPPORTED_ORT_API_VERSION),
                 version_string,
             });
         }
@@ -192,8 +201,8 @@ impl OrtRuntime {
         }
     }
 
-    /// Acquire the shared GPU inference mutex (used to serialize DirectML / CUDA / ROCm passes).
-    pub fn lock_gpu(&self) -> MutexGuard<'_, ()> {
+    /// Acquire the shared GPU inference mutex (used internally to serialize DirectML / CUDA / ROCm passes).
+    pub(crate) fn lock_gpu(&self) -> MutexGuard<'_, ()> {
         match self.gpu_mutex.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),

@@ -4,11 +4,8 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Lightweight UTAU resampler and phrase wavtool CLI clients (hifisampler, melos, melos-wavtool)"
-
-[[bin]]
-name = "hifisampler"
-path = "src/main.rs"
+description = "Lightweight UTAU resampler and phrase wavtool CLI clients (melos, melos-wavtool)"
+autobins = false
 
 [[bin]]
 name = "melos"
@@ -19,6 +16,7 @@ name = "melos-wavtool"
 path = "src/bin/melos_wavtool.rs"
 
 [dependencies]
+hifi_core = { path = "../hifi_core" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
@@ -26,4 +24,6 @@ serde_json = "1.0"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_Threading"] }
 
 [dev-dependencies]
+approx.workspace = true
+tempfile.workspace = true
 uuid.workspace = true

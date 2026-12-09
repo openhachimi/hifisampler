@@ -1,16 +1,22 @@
-//! Phrase-level continuous Mel+F0 synthesis manager, `MELOSNT1` note sidecar I/O,
+//! Phrase-level continuous Mel+F0 synthesis manager, `MELOSNT2` note sidecar I/O,
 //! bounded L1 `NotePrepCache`, and session-isolated `PhraseSessionStore`.
 
-use hifi_core::audio::{read_wav_with_target_rate, write_wav, AudioBuffer};
+use hifi_core::audio::{read_wav_raw, read_wav_with_target_rate, write_wav, AudioBuffer};
 use hifi_core::cache::{rename_with_retry, stat_sig, StatSig};
-use hifi_core::wavtool::WavtoolEnvelope;
+use hifi_core::wavtool::{
+    compute_voicing_gated_phase_lag, mix_note_with_adaptive_crossfade,
+    render_note_with_segmented_envelope, transparent_soft_clip, StandaloneWavtoolConfig,
+    WavtoolEnvelope, SOFT_CLIP_THRESHOLD,
+};
 use hifi_dsp::{
-    build_spliced_phrase_mel_and_f0, layout_phrase_timeline, PhraseNoteMelSlice, PhraseTimelineItem,
+    build_spliced_phrase_mel_and_f0, layout_phrase_timeline, mel_island_head_tail,
+    PhraseNoteMelSlice, PhraseTimelineItem,
 };
 use hifi_effects::{
-    apply_hg_growl, apply_lf_vocal_fry_in_place, apply_volume_and_peak_limit, gradient_1d_uniform,
-    interp_1d_clamped, FryExcitationResult,
+    apply_hg_growl_curve, apply_lf_vocal_fry_in_place, apply_lookahead_peak_limit,
+    apply_volume_and_peak_limit, gradient_1d_uniform, interp_1d_clamped, FryExcitationResult,
 };
+use hifi_lufs::{compute_lufs_target_gain, LoudnessNormOptions};
 use ndarray::Array2;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -21,17 +27,59 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-pub const MELOS_NOTE_MAGIC: &[u8; 8] = b"MELOSNT1";
-pub const MELOS_NOTE_VERSION: u32 = 1;
+pub const MELOS_NOTE_MAGIC: &[u8; 8] = b"MELOSNT2";
+pub const MELOS_NOTE_VERSION: u32 = 2;
 const MAX_SIDECAR_MELS: usize = 512;
 const MAX_SIDECAR_FRAMES: usize = 262_144;
 const MAX_SIDECAR_MEL_ELEMENTS: usize = 16_777_216;
+const MAX_SIDECAR_CUT_SAMPLES: usize = 84_672_000;
 pub const MAX_PHRASE_DURATION_MS: f64 = 1_800_000.0;
 
 const MAX_NOTE_PREP_RAM_ITEMS: usize = 512;
 const MAX_ACTIVE_PHRASE_SESSIONS: usize = 64;
 const PHRASE_SESSION_TTL: Duration = Duration::from_secs(600);
 const STUB_WAV_SAMPLE_COUNT: usize = 64;
+
+/// Acoustic configuration fingerprint embedded in `MELOSNT2` sidecars so server config changes
+/// (`sample_rate`, `hop_size`, `origin_hop_size`, `n_mels`, `n_fft`) automatically invalidate stale sidecars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidecarConfigFingerprint {
+    pub sample_rate: u32,
+    pub hop_size: u32,
+    pub origin_hop_size: u32,
+    pub n_mels: u32,
+    pub n_fft: u32,
+}
+
+impl Default for SidecarConfigFingerprint {
+    fn default() -> Self {
+        Self {
+            sample_rate: 44_100,
+            hop_size: 512,
+            origin_hop_size: 128,
+            n_mels: 128,
+            n_fft: 2048,
+        }
+    }
+}
+
+/// Post-vocoder loudness normalization options applied per `MelNote` span in phrase synthesis.
+#[derive(Debug, Clone, Copy)]
+pub struct PhraseLufsConfig {
+    pub wave_norm: bool,
+    pub trim_silence: bool,
+    pub silence_threshold: f64,
+}
+
+impl Default for PhraseLufsConfig {
+    fn default() -> Self {
+        Self {
+            wave_norm: true,
+            trim_silence: true,
+            silence_threshold: -52.0,
+        }
+    }
+}
 
 /// Returns sibling `<out_file>.melos` sidecar path (`res-xxxx.wav` -> `res-xxxx.wav.melos`),
 /// matching OpenUtau's `DeleteCacheFiles()` prefix glob (`res-xxxx*`).
@@ -103,13 +151,18 @@ pub struct PreparedNote {
     pub cut_r: usize,
     pub scale: f64,
     pub p_gain: f64,
+    /// Optional UTAU `P`-flag loudness normalization strength (`0..=100`) evaluated post-vocoder.
+    /// `Some(1..=100)` measures LUFS on the synthesized note waveform; `Some(0)` disables `P` (`1.0`);
+    /// `None` falls back to `p_gain`.
+    pub p_strength: Option<u8>,
     pub volume: f64,
     pub a_mod: i32,
     pub hg: i32,
     pub fry_ctx: Option<FryExcitationResult>,
+    pub fingerprint: SidecarConfigFingerprint,
 }
 
-/// Binary `MELOSNT1` sidecar serialization errors.
+/// Binary `MELOSNT2` sidecar serialization errors.
 #[derive(Debug)]
 pub enum SidecarError {
     Io(io::Error),
@@ -120,7 +173,7 @@ impl std::fmt::Display for SidecarError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SidecarError::Io(e) => write!(f, "Sidecar I/O error: {e}"),
-            SidecarError::Invalid(msg) => write!(f, "Invalid MELOSNT1 sidecar: {msg}"),
+            SidecarError::Invalid(msg) => write!(f, "Invalid MELOSNT2 sidecar: {msg}"),
         }
     }
 }
@@ -207,7 +260,7 @@ fn read_f64_vec<R: Read>(r: &mut R, len: usize) -> Result<Vec<f64>, SidecarError
     Ok(out)
 }
 
-/// Atomically writes `PreparedNote` to `<out_file>.melos` in `MELOSNT1` format.
+/// Atomically writes `PreparedNote` to `<out_file>.melos` in `MELOSNT2` format.
 pub fn save_note_sidecar(path: &Path, note: &PreparedNote) -> Result<(), SidecarError> {
     let n_mels = note.mel_render.nrows();
     let n_frames = note.mel_render.ncols();
@@ -219,6 +272,12 @@ pub fn save_note_sidecar(path: &Path, note: &PreparedNote) -> Result<(), Sidecar
         return Err(SidecarError::Invalid(
             "Inconsistent PreparedNote vector lengths".into(),
         ));
+    }
+    if note.cut_l > note.cut_r || note.cut_r > MAX_SIDECAR_CUT_SAMPLES {
+        return Err(SidecarError::Invalid(format!(
+            "Invalid cut bounds ({}..{})",
+            note.cut_l, note.cut_r
+        )));
     }
 
     let safe_dest = hifi_core::audio::to_os_long_path(path);
@@ -233,7 +292,7 @@ pub fn save_note_sidecar(path: &Path, note: &PreparedNote) -> Result<(), Sidecar
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("note");
-    let tmp_name = format!(".{}.{}.tmp", stem, Uuid::new_v4().simple());
+    let tmp_name = format!(".melos.{}.{}.tmp", stem, Uuid::new_v4().simple());
     let raw_tmp = match safe_dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.join(&tmp_name),
         _ => PathBuf::from(&tmp_name),
@@ -255,6 +314,11 @@ pub fn save_note_sidecar(path: &Path, note: &PreparedNote) -> Result<(), Sidecar
         let mut w = BufWriter::new(file);
         w.write_all(MELOS_NOTE_MAGIC)?;
         w.write_all(&MELOS_NOTE_VERSION.to_le_bytes())?;
+        w.write_all(&note.fingerprint.sample_rate.to_le_bytes())?;
+        w.write_all(&note.fingerprint.hop_size.to_le_bytes())?;
+        w.write_all(&note.fingerprint.origin_hop_size.to_le_bytes())?;
+        w.write_all(&note.fingerprint.n_mels.to_le_bytes())?;
+        w.write_all(&note.fingerprint.n_fft.to_le_bytes())?;
         w.write_all(&(n_mels as u32).to_le_bytes())?;
         w.write_all(&(n_frames as u32).to_le_bytes())?;
         w.write_all(&note.new_start.to_le_bytes())?;
@@ -268,10 +332,12 @@ pub fn save_note_sidecar(path: &Path, note: &PreparedNote) -> Result<(), Sidecar
         w.write_all(&note.hg.to_le_bytes())?;
 
         let has_amod: u8 = if note.a_mod != 0 { 1 } else { 0 };
-        w.write_all(&[has_amod])?;
-
         let has_fry: u8 = if note.fry_ctx.is_some() { 1 } else { 0 };
-        w.write_all(&[has_fry])?;
+        let p_strength_tag: u8 = match note.p_strength {
+            None => 255,
+            Some(v) => v.min(100),
+        };
+        w.write_all(&[has_amod, has_fry, p_strength_tag, 0])?;
 
         let mel_owned;
         let mel_slice = match note.mel_render.as_slice() {
@@ -310,8 +376,11 @@ pub fn save_note_sidecar(path: &Path, note: &PreparedNote) -> Result<(), Sidecar
     Ok(())
 }
 
-/// Reads and validates a `PreparedNote` from `<out_file>.melos`.
-pub fn load_note_sidecar(path: &Path) -> Result<Option<PreparedNote>, SidecarError> {
+/// Reads and validates a `PreparedNote` from `<out_file>.melos`, verifying `expected_fp` when supplied.
+pub fn load_note_sidecar_with_fingerprint(
+    path: &Path,
+    expected_fp: Option<SidecarConfigFingerprint>,
+) -> Result<Option<PreparedNote>, SidecarError> {
     let safe_path = hifi_core::audio::to_os_long_path(path);
     let file = match File::open(&safe_path) {
         Ok(f) => f,
@@ -331,6 +400,22 @@ pub fn load_note_sidecar(path: &Path) -> Result<Option<PreparedNote>, SidecarErr
             "Unsupported version {version}"
         )));
     }
+    let fingerprint = SidecarConfigFingerprint {
+        sample_rate: read_u32_le(&mut r)?,
+        hop_size: read_u32_le(&mut r)?,
+        origin_hop_size: read_u32_le(&mut r)?,
+        n_mels: read_u32_le(&mut r)?,
+        n_fft: read_u32_le(&mut r)?,
+    };
+    if let Some(exp) = expected_fp {
+        if fingerprint != exp {
+            return Err(SidecarError::Invalid(format!(
+                "Sidecar acoustic fingerprint {:?} does not match server config {:?}",
+                fingerprint, exp
+            )));
+        }
+    }
+
     let n_mels = read_u32_le(&mut r)? as usize;
     let n_frames = read_u32_le(&mut r)? as usize;
     if n_mels == 0 || n_mels > MAX_SIDECAR_MELS || n_frames == 0 || n_frames > MAX_SIDECAR_FRAMES {
@@ -346,6 +431,7 @@ pub fn load_note_sidecar(path: &Path) -> Result<Option<PreparedNote>, SidecarErr
     let volume = read_f64_le(&mut r)?;
     if !new_start.is_finite()
         || !new_end.is_finite()
+        || new_end < new_start
         || !scale.is_finite()
         || scale <= 0.0
         || !p_gain.is_finite()
@@ -357,21 +443,37 @@ pub fn load_note_sidecar(path: &Path) -> Result<Option<PreparedNote>, SidecarErr
         ));
     }
 
-    let cut_l = read_u64_le(&mut r)? as usize;
-    let cut_r = read_u64_le(&mut r)? as usize;
+    let cut_l_u64 = read_u64_le(&mut r)?;
+    let cut_r_u64 = read_u64_le(&mut r)?;
+    if cut_l_u64 > cut_r_u64 || cut_r_u64 > (MAX_SIDECAR_CUT_SAMPLES as u64) {
+        return Err(SidecarError::Invalid(format!(
+            "Sidecar cut bounds ({cut_l_u64}..{cut_r_u64}) exceed safety limit"
+        )));
+    }
+    let cut_l = cut_l_u64 as usize;
+    let cut_r = cut_r_u64 as usize;
     let a_mod = read_i32_le(&mut r)?;
     let hg = read_i32_le(&mut r)?;
 
-    let mut flags_buf = [0u8; 2];
+    let mut flags_buf = [0u8; 4];
     r.read_exact(&mut flags_buf)?;
     let has_amod = flags_buf[0] != 0;
     let has_fry = flags_buf[1] != 0;
+    let p_strength = match flags_buf[2] {
+        255 => None,
+        v if v <= 100 => Some(v),
+        other => {
+            return Err(SidecarError::Invalid(format!(
+                "Invalid sidecar p_strength byte {other}"
+            )));
+        }
+    };
 
     let mel_len = n_mels
         .checked_mul(n_frames)
         .filter(|&len| len <= MAX_SIDECAR_MEL_ELEMENTS)
         .ok_or_else(|| SidecarError::Invalid("Mel shape exceeds safety limit".into()))?;
-    let expected_bytes = (86u64)
+    let expected_bytes = (108u64)
         .checked_add((mel_len as u64).saturating_mul(4))
         .and_then(|n| n.checked_add((n_frames as u64).saturating_mul(20)))
         .and_then(|n| {
@@ -444,11 +546,18 @@ pub fn load_note_sidecar(path: &Path) -> Result<Option<PreparedNote>, SidecarErr
         cut_r,
         scale,
         p_gain,
+        p_strength,
         volume,
         a_mod,
         hg,
         fry_ctx,
+        fingerprint,
     }))
+}
+
+/// Reads and validates a `PreparedNote` from `<out_file>.melos` without config fingerprint constraint.
+pub fn load_note_sidecar(path: &Path) -> Result<Option<PreparedNote>, SidecarError> {
+    load_note_sidecar_with_fingerprint(path, None)
 }
 
 /// Writes a minimal valid 64-sample 16-bit mono PCM WAV stub cleanly for OpenUtau checks.
@@ -462,6 +571,23 @@ pub fn write_stub_wav(path: &Path, sample_rate: u32) -> Result<(), String> {
     write_wav(path, &stub).map_err(|e| e.to_string())
 }
 
+/// Returns `true` iff `path` is an exact 64-sample all-zero mono PCM stub written by Melos
+/// (never misclassifying short non-zero external resampler WAVs).
+pub fn is_melos_stub_wav(path: &Path) -> bool {
+    let safe = hifi_core::audio::to_os_long_path(path);
+    let Ok(meta) = fs::metadata(&safe) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 256 {
+        return false;
+    }
+    read_wav_raw(path).is_ok_and(|buf| {
+        buf.channels == 1
+            && buf.samples.len() == STUB_WAV_SAMPLE_COUNT
+            && buf.samples.iter().all(|&s| s == 0.0)
+    })
+}
+
 /// Checks that sibling `.melos` sidecar is at least as fresh as `<wav_path>` when `<wav_path>` exists.
 pub fn is_sidecar_fresh_for_wav(wav_path: &Path, sidecar_path: &Path) -> bool {
     let Some(w_sig) = stat_sig(wav_path) else {
@@ -473,6 +599,31 @@ pub fn is_sidecar_fresh_for_wav(wav_path: &Path, sidecar_path: &Path) -> bool {
     s_sig.mtime_ns >= w_sig.mtime_ns
 }
 
+/// Computes an exact 64-bit FNV-1a signature over a resampler argument vector
+/// (normalizing `in_file` and `out_file` path keys and delimiting all arguments)
+/// so prefetched L1 `PreparedNote` entries are only consumed when `melos.exe`'s
+/// actual `env::args()` match `temp.bat` 100%.
+pub fn compute_resampler_args_hash(raw_args: &[String]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    for (idx, arg) in raw_args.iter().enumerate() {
+        if idx <= 1 {
+            let norm = normalize_path_key(Path::new(arg));
+            feed(norm.as_bytes());
+        } else {
+            feed(arg.trim().as_bytes());
+        }
+    }
+    h
+}
+
 #[derive(Clone)]
 struct CachedNoteEntry {
     prepared: Arc<PreparedNote>,
@@ -480,10 +631,12 @@ struct CachedNoteEntry {
     wav_sig: Option<StatSig>,
 }
 
-/// Bounded L1 RAM LRU tracking prepared note features and whether `<out_file>` is a stub WAV.
+/// Bounded L1 RAM LRU tracking prepared note features, prefetched batch hints, and stub WAV status.
 pub struct NotePrepCache {
     order: VecDeque<String>,
     map: HashMap<String, CachedNoteEntry>,
+    prefetch_order: VecDeque<String>,
+    prefetched: HashMap<String, (u64, Arc<PreparedNote>)>,
 }
 
 impl Default for NotePrepCache {
@@ -491,13 +644,58 @@ impl Default for NotePrepCache {
         Self {
             order: VecDeque::with_capacity(MAX_NOTE_PREP_RAM_ITEMS),
             map: HashMap::with_capacity(MAX_NOTE_PREP_RAM_ITEMS),
+            prefetch_order: VecDeque::with_capacity(MAX_NOTE_PREP_RAM_ITEMS),
+            prefetched: HashMap::with_capacity(MAX_NOTE_PREP_RAM_ITEMS),
         }
     }
 }
 
 impl NotePrepCache {
+    pub fn insert_prefetched(
+        &mut self,
+        out_file: &Path,
+        args_hash: u64,
+        prepared: Arc<PreparedNote>,
+    ) {
+        let key = normalize_path_key(out_file);
+        if self.prefetched.contains_key(&key) {
+            self.prefetch_order.retain(|k| k != &key);
+        } else {
+            while self.prefetched.len() >= MAX_NOTE_PREP_RAM_ITEMS {
+                if let Some(evicted) = self.prefetch_order.pop_front() {
+                    self.prefetched.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.prefetch_order.push_back(key.clone());
+        self.prefetched.insert(key, (args_hash, prepared));
+    }
+
+    pub fn take_prefetched(
+        &mut self,
+        out_file: &Path,
+        expected_args_hash: u64,
+    ) -> Option<Arc<PreparedNote>> {
+        let key = normalize_path_key(out_file);
+        let (stored_hash, prepared) = self.prefetched.remove(&key)?;
+        self.prefetch_order.retain(|k| k != &key);
+        (stored_hash == expected_args_hash).then_some(prepared)
+    }
+
+    pub fn has_prefetched(&self, out_file: &Path, expected_args_hash: u64) -> bool {
+        let key = normalize_path_key(out_file);
+        self.prefetched
+            .get(&key)
+            .is_some_and(|(h, _)| *h == expected_args_hash)
+    }
+
     pub fn insert(&mut self, out_file: &Path, prepared: Arc<PreparedNote>, is_stub: bool) {
         let key = normalize_path_key(out_file);
+        if self.prefetched.remove(&key).is_some() {
+            self.prefetch_order.retain(|k| k != &key);
+        }
         if self.map.contains_key(&key) {
             self.order.retain(|k| k != &key);
         } else {
@@ -525,7 +723,7 @@ impl NotePrepCache {
         let key = normalize_path_key(out_file);
         let cur_sig = stat_sig(out_file);
         if let Some(entry) = self.map.get(&key).cloned() {
-            if entry.wav_sig.is_some() && cur_sig != entry.wav_sig {
+            if cur_sig != entry.wav_sig {
                 self.map.remove(&key);
                 self.order.retain(|k| k != &key);
                 return None;
@@ -535,6 +733,16 @@ impl NotePrepCache {
             return Some((entry.prepared, entry.is_stub));
         }
         None
+    }
+
+    pub fn remove(&mut self, out_file: &Path) {
+        let key = normalize_path_key(out_file);
+        if self.map.remove(&key).is_some() {
+            self.order.retain(|k| k != &key);
+        }
+        if self.prefetched.remove(&key).is_some() {
+            self.prefetch_order.retain(|k| k != &key);
+        }
     }
 
     pub fn mark_backfilled(&mut self, out_file: &Path) {
@@ -547,8 +755,16 @@ impl NotePrepCache {
     }
 }
 
+/// JSON request payload for `POST /phrase/prefetch` (Step-0 `temp.bat` concurrent note preparation).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PhrasePrefetchRequest {
+    pub current_args: Vec<String>,
+    #[serde(default)]
+    pub upcoming_args: Vec<Vec<String>>,
+}
+
 /// JSON request payload for `POST /phrase/wavtool`.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct WavtoolStepRequest {
     pub output_file: String,
     pub input_file: String,
@@ -564,6 +780,8 @@ pub struct WavtoolStepRequest {
     pub expected_steps: Option<usize>,
     #[serde(default)]
     pub fallback_resampler_args: Option<Vec<String>>,
+    #[serde(default)]
+    pub force_direct_audio: bool,
     #[serde(default)]
     pub request_id: Option<u64>,
 }
@@ -600,6 +818,12 @@ pub enum PhraseStepKind {
     DirectAudio {
         wav_path: PathBuf,
     },
+    /// Pre-rendered audio prefix adopted from an active standalone `MWCURS03` cursor when a
+    /// `UnixWavtool` phrase starts on external/rest steps before `hifiserver` boots and then
+    /// transitions to `melos` notes (already carries baked envelopes, mixed 1:1).
+    PreRenderedAudio {
+        samples: Arc<Vec<f32>>,
+    },
     Silence,
 }
 
@@ -618,6 +842,7 @@ pub struct PhraseSession {
     pub committed: bool,
     pub last_touched: Instant,
     pub attempted_steps: usize,
+    pub last_written_output_sig: Option<StatSig>,
     pub seen_request_ids: VecDeque<u64>,
     pub steps: Vec<PhraseStepRecord>,
 }
@@ -629,6 +854,7 @@ impl PhraseSession {
             committed: false,
             last_touched: Instant::now(),
             attempted_steps: 0,
+            last_written_output_sig: None,
             seen_request_ids: VecDeque::with_capacity(16),
             steps: Vec::new(),
         }
@@ -639,6 +865,7 @@ impl PhraseSession {
         self.committed = false;
         self.last_touched = Instant::now();
         self.attempted_steps = 0;
+        self.last_written_output_sig = None;
         self.seen_request_ids.clear();
         self.steps.clear();
     }
@@ -765,6 +992,7 @@ pub fn synthesize_phrase_steps<F>(
     hop_size: usize,
     sample_rate: u32,
     peak_limit: f64,
+    lufs_cfg: PhraseLufsConfig,
     run_vocoder: F,
 ) -> Result<PhraseRenderResult, String>
 where
@@ -787,7 +1015,7 @@ where
                     volume: prepared.volume,
                 }));
             }
-            PhraseStepKind::DirectAudio { .. } => {
+            PhraseStepKind::DirectAudio { .. } | PhraseStepKind::PreRenderedAudio { .. } => {
                 timeline_items.push(PhraseTimelineItem::DirectAudio {
                     dur_ms: step.dur_ms,
                     envelope: step.envelope.clone(),
@@ -817,7 +1045,8 @@ where
     }
 
     let total_samples = layout.total_samples;
-    let sr_f = sample_rate as f64;
+    let sr_f = sample_rate.max(1) as f64;
+    let thop_sec = (hop_size as f64) / sr_f;
     let mut render = match build_spliced_phrase_mel_and_f0(&layout, n_mels, hop_size, sample_rate) {
         Some(spliced) => {
             let wav_padded = run_vocoder(&spliced.mel, &spliced.f0)?;
@@ -841,7 +1070,7 @@ where
         None => vec![0.0_f32; total_samples],
     };
 
-    // Identify first and last MelNote span indices for overlap-weight normalized per-note FX blending.
+    // Identify active MelNote span indices and per-island boundary flags.
     let mel_span_indices: Vec<usize> = layout
         .spans
         .iter()
@@ -849,8 +1078,250 @@ where
         .filter(|(_, sp)| sp.is_mel_note && sp.dur_ms > 0.0)
         .map(|(i, _)| i)
         .collect();
-    let first_mel_span = mel_span_indices.first().copied();
-    let last_mel_span = mel_span_indices.last().copied();
+    let island_flags: HashMap<usize, (bool, bool)> = mel_span_indices
+        .iter()
+        .map(|&idx| (idx, mel_island_head_tail(&layout, &mel_span_indices, idx)))
+        .collect();
+
+    // 1. Restore pre-analysis `1.0 / scale_k` smoothly across overlapping MelNote spans before HG & LUFS.
+    let any_non_unity_scale = mel_span_indices.iter().any(|&span_idx| {
+        let step = &steps[layout.spans[span_idx].item_index];
+        matches!(&step.kind, PhraseStepKind::MelNote { prepared, .. } if (prepared.scale - 1.0).abs() > 1e-6 && prepared.scale > 1e-6 && prepared.scale.is_finite())
+    });
+    if any_non_unity_scale {
+        let mut num = vec![0.0_f64; total_samples];
+        let mut den = vec![0.0_f64; total_samples];
+        for &span_idx in &mel_span_indices {
+            let span = &layout.spans[span_idx];
+            let PhraseStepKind::MelNote { prepared, .. } = &steps[span.item_index].kind else {
+                continue;
+            };
+            let inv_scale = if prepared.scale > 1e-6 && prepared.scale.is_finite() {
+                1.0 / prepared.scale
+            } else {
+                1.0
+            };
+            let (is_head, is_tail) = island_flags.get(&span_idx).copied().unwrap_or((true, true));
+            let s0 = span.start_sample.min(total_samples);
+            let s1 = span.end_sample.min(total_samples);
+            for dst in s0..s1 {
+                let pos_ms = ((dst - span.start_sample) as f64) * 1000.0 / sr_f;
+                let w = span
+                    .envelope
+                    .evaluate_mel_blend_weight(pos_ms, span.dur_ms, is_head, is_tail)
+                    .max(1e-6);
+                num[dst] += inv_scale * w;
+                den[dst] += w;
+            }
+        }
+        for (i, sample) in render.iter_mut().enumerate() {
+            if den[i] > 0.0 {
+                *sample = ((*sample as f64) * (num[i] / den[i])) as f32;
+            }
+        }
+    }
+
+    // 2. Continuous-LFO phrase-wide HG growl (`apply_hg_growl_curve`): single uninterrupted 80 Hz
+    //    phase across note boundaries (eliminates span IIR clicks & overlap LFO flanging).
+    let any_hg = mel_span_indices.iter().any(|&span_idx| {
+        let step = &steps[layout.spans[span_idx].item_index];
+        matches!(&step.kind, PhraseStepKind::MelNote { prepared, .. } if prepared.hg > 0)
+    });
+    if any_hg {
+        let mut hg_num = vec![0.0_f64; total_samples];
+        let mut hg_den = vec![0.0_f64; total_samples];
+        for &span_idx in &mel_span_indices {
+            let span = &layout.spans[span_idx];
+            let PhraseStepKind::MelNote { prepared, .. } = &steps[span.item_index].kind else {
+                continue;
+            };
+            let strength = (prepared.hg.clamp(0, 100) as f64) / 100.0;
+            let (is_head, is_tail) = island_flags.get(&span_idx).copied().unwrap_or((true, true));
+            let s0 = span.start_sample.min(total_samples);
+            let s1 = span.end_sample.min(total_samples);
+            for dst in s0..s1 {
+                let pos_ms = ((dst - span.start_sample) as f64) * 1000.0 / sr_f;
+                let w = span
+                    .envelope
+                    .evaluate_mel_blend_weight(pos_ms, span.dur_ms, is_head, is_tail)
+                    .max(1e-6);
+                hg_num[dst] += strength * w;
+                hg_den[dst] += w;
+            }
+        }
+        let mut strength_curve = vec![0.0_f32; total_samples];
+        for i in 0..total_samples {
+            if hg_den[i] > 0.0 {
+                strength_curve[i] = (hg_num[i] / hg_den[i]).clamp(0.0, 1.0) as f32;
+            }
+        }
+        render = apply_hg_growl_curve(&render, sample_rate, &strength_curve);
+    }
+
+    // 3. Per-span post-vocoder `P`-flag LUFS normalization gain (measured on each note's
+    //    synthesized waveform rather than raw source WAV, matching single-note loudness).
+    let min_core_samples = ((sample_rate as usize) / 25).max(64); // 40 ms minimum core window
+    let mut span_p_gains = vec![1.0_f64; layout.spans.len()];
+    for (mel_pos, &span_idx) in mel_span_indices.iter().enumerate() {
+        let span = &layout.spans[span_idx];
+        let PhraseStepKind::MelNote { prepared, .. } = &steps[span.item_index].kind else {
+            continue;
+        };
+        let s0 = span.start_sample.min(total_samples);
+        let s1 = span.end_sample.min(total_samples);
+        if s1 <= s0 {
+            continue;
+        }
+        let p_gain = match prepared.p_strength {
+            Some(0) => 1.0,
+            Some(p_str) if lufs_cfg.wave_norm => {
+                let prev_end = if mel_pos > 0 {
+                    layout.spans[mel_span_indices[mel_pos - 1]]
+                        .end_sample
+                        .min(total_samples)
+                } else {
+                    0
+                };
+                let next_start = if mel_pos + 1 < mel_span_indices.len() {
+                    layout.spans[mel_span_indices[mel_pos + 1]]
+                        .start_sample
+                        .min(total_samples)
+                } else {
+                    total_samples
+                };
+                let core_s0 = s0.max(prev_end).min(s1);
+                let core_s1 = s1.min(next_start).max(core_s0);
+                let (m0, m1) = if core_s1.saturating_sub(core_s0) >= min_core_samples {
+                    (core_s0, core_s1)
+                } else {
+                    (s0, s1)
+                };
+                let opts = LoudnessNormOptions {
+                    target_loudness: -16.0,
+                    strength: p_str.min(100) as f64,
+                    trim_silence: lufs_cfg.trim_silence,
+                    silence_threshold: lufs_cfg.silence_threshold,
+                    exclude_tail_pad_in_measure: true,
+                    ..LoudnessNormOptions::default()
+                };
+                compute_lufs_target_gain(&render[m0..m1], sample_rate, opts)
+                    .unwrap_or(1.0)
+                    .clamp(0.01, 100.0)
+            }
+            Some(_) => 1.0,
+            None => {
+                if prepared.p_gain.is_finite() && prepared.p_gain > 0.0 {
+                    prepared.p_gain
+                } else {
+                    1.0
+                }
+            }
+        };
+        span_p_gains[span_idx] = p_gain;
+    }
+
+    // 4. Haloed post-`P` LF vocal fry shaper (`±80 ms` zero-phase IIR padding + neighbor masking +
+    //    partition-of-unity crossfade with clean sibling notes).
+    let any_fry = mel_span_indices.iter().any(|&span_idx| {
+        let step = &steps[layout.spans[span_idx].item_index];
+        matches!(
+            &step.kind,
+            PhraseStepKind::MelNote { prepared, .. }
+                if prepared
+                    .fry_ctx
+                    .as_ref()
+                    .is_some_and(|c| c.fry_env.iter().copied().fold(0.0_f64, f64::max) > 1e-4)
+        )
+    });
+    if any_fry {
+        let halo_samples = ((0.080 * sr_f).round() as usize).max(64);
+        let base_render = render.clone();
+        let mut fx_accum = vec![0.0_f64; total_samples];
+        let mut weight_accum = vec![0.0_f64; total_samples];
+
+        for &span_idx in &mel_span_indices {
+            let span = &layout.spans[span_idx];
+            if span.end_sample <= span.start_sample {
+                continue;
+            }
+            let step = &steps[span.item_index];
+            let PhraseStepKind::MelNote { prepared, .. } = &step.kind else {
+                continue;
+            };
+            let s0 = span.start_sample.min(total_samples);
+            let s1 = span.end_sample.min(total_samples);
+            if s1 <= s0 {
+                continue;
+            }
+            let (is_head, is_tail) = island_flags.get(&span_idx).copied().unwrap_or((true, true));
+            let has_fry = prepared
+                .fry_ctx
+                .as_ref()
+                .is_some_and(|c| c.fry_env.iter().copied().fold(0.0_f64, f64::max) > 1e-4);
+
+            if has_fry {
+                if let Some(ref ctx) = prepared.fry_ctx {
+                    let halo_s0 = s0.saturating_sub(halo_samples);
+                    let halo_s1 = (s1 + halo_samples).min(total_samples);
+                    let lead = s0 - halo_s0;
+                    let span_len = s1 - s0;
+                    let p_gain = span_p_gains[span_idx];
+                    let p_f32 = p_gain as f32;
+                    let inv_p_f32 = (1.0 / p_gain.max(1e-6)) as f32;
+
+                    let mut halo_seg: Vec<f32> = base_render[halo_s0..halo_s1]
+                        .iter()
+                        .map(|&x| x * p_f32)
+                        .collect();
+
+                    let note_t0 = ctx.new_start + step.stp_ms / 1000.0;
+                    let note_t1 = note_t0 + (span_len as f64) / sr_f;
+                    let mut shifted_ctx = ctx.clone();
+                    shifted_ctx.new_start = note_t0 - (lead as f64) / sr_f;
+                    shifted_ctx.new_end = shifted_ctx.new_start + (halo_seg.len() as f64) / sr_f;
+                    for (j, &tm) in shifted_ctx.t_mel.iter().enumerate() {
+                        if tm < note_t0 - thop_sec || tm > note_t1 + thop_sec {
+                            if let Some(slot) = shifted_ctx.fry_env.get_mut(j) {
+                                *slot = 0.0;
+                            }
+                        }
+                    }
+
+                    apply_lf_vocal_fry_in_place(&mut halo_seg, Some(&shifted_ctx), sample_rate);
+
+                    let core_slice = &halo_seg[lead..lead + span_len];
+                    for (local_i, &fx_scaled) in core_slice.iter().enumerate() {
+                        let dst = s0 + local_i;
+                        let pos_ms = ((dst - span.start_sample) as f64) * 1000.0 / sr_f;
+                        let w = span
+                            .envelope
+                            .evaluate_mel_blend_weight(pos_ms, span.dur_ms, is_head, is_tail)
+                            .max(1e-6);
+                        fx_accum[dst] += ((fx_scaled * inv_p_f32) as f64) * w;
+                        weight_accum[dst] += w;
+                    }
+                    continue;
+                }
+            }
+
+            // Clean non-fry MelNote span contributes untouched `base_render` to partition-of-unity blend.
+            for dst in s0..s1 {
+                let pos_ms = ((dst - span.start_sample) as f64) * 1000.0 / sr_f;
+                let w = span
+                    .envelope
+                    .evaluate_mel_blend_weight(pos_ms, span.dur_ms, is_head, is_tail)
+                    .max(1e-6);
+                fx_accum[dst] += (base_render[dst] as f64) * w;
+                weight_accum[dst] += w;
+            }
+        }
+
+        for i in 0..total_samples {
+            if weight_accum[i] > 0.0 {
+                render[i] = (fx_accum[i] / weight_accum[i]) as f32;
+            }
+        }
+    }
 
     // Precompute A-flag modulation frame gains per MelNote span (if non-zero).
     let amod_gains: Vec<Option<Vec<f64>>> = steps
@@ -863,82 +1334,10 @@ where
         })
         .collect();
 
-    // Apply per-note HG growl and LF vocal fry smoothly before final sample-level envelope.
-    // We snapshot pre-FX `render` only if any note actually activates HG or vocal fry.
-    let any_fx = steps.iter().any(|step| match &step.kind {
-        PhraseStepKind::MelNote { prepared, .. } => {
-            prepared.hg > 0
-                || prepared
-                    .fry_ctx
-                    .as_ref()
-                    .is_some_and(|c| c.fry_env.iter().copied().fold(0.0_f64, f64::max) > 1e-4)
-        }
-        _ => false,
-    });
-
-    if any_fx {
-        let base_render = render.clone();
-        let mut fx_accum = vec![0.0_f64; total_samples];
-        let mut weight_accum = vec![0.0_f64; total_samples];
-
-        for (span_idx, span) in layout.spans.iter().enumerate() {
-            if !span.is_mel_note || span.end_sample <= span.start_sample {
-                continue;
-            }
-            let step = &steps[span.item_index];
-            let PhraseStepKind::MelNote { prepared, .. } = &step.kind else {
-                continue;
-            };
-            let has_hg = prepared.hg > 0;
-            let has_fry = prepared
-                .fry_ctx
-                .as_ref()
-                .is_some_and(|c| c.fry_env.iter().copied().fold(0.0_f64, f64::max) > 1e-4);
-
-            let s0 = span.start_sample.min(total_samples);
-            let s1 = span.end_sample.min(total_samples);
-            if s1 <= s0 {
-                continue;
-            }
-
-            let mut seg = base_render[s0..s1].to_vec();
-            if has_hg {
-                seg = apply_hg_growl(&seg, sample_rate, prepared.hg);
-            }
-            if has_fry {
-                if let Some(ref ctx) = prepared.fry_ctx {
-                    let stp_sec = step.stp_ms.max(0.0) / 1000.0;
-                    let mut shifted_ctx = ctx.clone();
-                    shifted_ctx.new_start = ctx.new_start + stp_sec;
-                    shifted_ctx.new_end = shifted_ctx.new_start + (seg.len() as f64) / sr_f;
-                    apply_lf_vocal_fry_in_place(&mut seg, Some(&shifted_ctx), sample_rate);
-                }
-            }
-
-            let is_head = first_mel_span == Some(span_idx);
-            let is_tail = last_mel_span == Some(span_idx);
-            for (local_i, &fx_val) in seg.iter().enumerate() {
-                let dst = s0 + local_i;
-                let pos_ms = ((dst - span.start_sample) as f64) * 1000.0 / sr_f;
-                let w = span
-                    .envelope
-                    .evaluate_mel_blend_weight(pos_ms, span.dur_ms, is_head, is_tail)
-                    .max(1e-6);
-                fx_accum[dst] += (fx_val as f64) * w;
-                weight_accum[dst] += w;
-            }
-        }
-
-        for i in 0..total_samples {
-            if weight_accum[i] > 0.0 {
-                render[i] = (fx_accum[i] / weight_accum[i]) as f32;
-            }
-        }
-    }
-
-    // Collect pre-envelope backfills for any stub WAVs (so switching Wavtool back to `convergence` works).
+    // 5. Collect pre-envelope backfills for any stub WAVs (matching single-note resampler levels:
+    //    includes `1/scale`, `HG`, post-vocoder `P` LUFS, `LF` fry, `A`-mod, and `volume`).
     let mut backfills: Vec<(PathBuf, Vec<f32>)> = Vec::new();
-    for span in &layout.spans {
+    for (span_idx, span) in layout.spans.iter().enumerate() {
         let step = &steps[span.item_index];
         if let PhraseStepKind::MelNote {
             prepared,
@@ -953,9 +1352,9 @@ where
             let expected_len = prepared
                 .cut_r
                 .saturating_sub(prepared.cut_l)
-                .max(stp_samples + s1.saturating_sub(s0));
+                .max(stp_samples + s1.saturating_sub(s0))
+                .min(MAX_SIDECAR_CUT_SAMPLES);
             let mut note_wav = vec![0.0_f32; expected_len];
-            // Fill front stp_samples from earlier phrase samples if available
             if stp_samples > 0 && s0 > 0 {
                 let copy_front = stp_samples.min(s0);
                 let src_front = s0 - copy_front;
@@ -969,6 +1368,12 @@ where
                 note_wav[stp_samples..stp_samples + body_copy]
                     .copy_from_slice(&render[s0..s0 + body_copy]);
             }
+            let p_f32 = span_p_gains[span_idx] as f32;
+            if (p_f32 - 1.0).abs() > 1e-6 {
+                for sample in &mut note_wav {
+                    *sample *= p_f32;
+                }
+            }
             if let Some(gains) = amod_gains[span.item_index].as_deref() {
                 for (idx, sample) in note_wav.iter_mut().enumerate() {
                     let t_audio = prepared.new_start + (idx as f64) / sr_f;
@@ -976,12 +1381,13 @@ where
                     *sample *= g_amod;
                 }
             }
-            apply_volume_and_peak_limit(&mut note_wav, 100.0, peak_limit);
+            apply_volume_and_peak_limit(&mut note_wav, prepared.volume, peak_limit);
             backfills.push((path.clone(), note_wav));
         }
     }
 
-    // Apply sample-accurate UTAU amplitude envelope `E_wave[n] = sum_k g_k(n) * a_mod_k(n)` across MelNotes.
+    // 6. Apply sample-accurate UTAU amplitude envelope + `A`-mod + post-vocoder `P`-gain + `volume`
+    //    in the linear waveform domain, followed by local 5ms-lookahead peak limiting.
     if !mel_span_indices.is_empty() {
         let mut e_wave = vec![0.0_f64; total_samples];
         for &span_idx in &mel_span_indices {
@@ -992,8 +1398,14 @@ where
             };
             let s0 = span.start_sample.min(total_samples);
             let s1 = span.end_sample.min(total_samples);
-            let stp_sec = step.stp_ms.max(0.0) / 1000.0;
+            let stp_sec = step.stp_ms / 1000.0;
             let frame_gains = amod_gains[span.item_index].as_deref();
+            let vol_gain = if prepared.volume.is_finite() {
+                (prepared.volume / 100.0).max(0.0)
+            } else {
+                1.0
+            };
+            let note_gain = span_p_gains[span_idx] * vol_gain;
 
             for (n, e_slot) in e_wave[s0..s1].iter_mut().enumerate() {
                 let pos_ms = ((s0 + n - span.start_sample) as f64) * 1000.0 / sr_f;
@@ -1008,16 +1420,43 @@ where
                     }
                     None => 1.0,
                 };
-                *e_slot += g_env * g_amod;
+                *e_slot += g_env * g_amod * note_gain;
             }
         }
         for (x, &e) in render.iter_mut().zip(e_wave.iter()) {
             *x = ((*x as f64) * e) as f32;
         }
+        apply_lookahead_peak_limit(&mut render, peak_limit, sample_rate);
     }
 
-    // Mix DirectAudio items (e.g. OpenUtau $direct=True or external third-party resampler WAVs).
+    // Mix any adopted standalone `PreRenderedAudio` prefixes 1:1 first (their note envelopes and
+    // release tails are already baked in) so subsequent MelNote / DirectAudio steps overlap cleanly.
+    let wt_cfg = StandaloneWavtoolConfig::from_env();
     for span in &layout.spans {
+        let step = &steps[span.item_index];
+        let PhraseStepKind::PreRenderedAudio { ref samples } = step.kind else {
+            continue;
+        };
+        let s0 = span.start_sample.min(total_samples);
+        let s1 = span.end_sample.min(total_samples);
+        let avail = (s1.saturating_sub(s0)).min(samples.len());
+        for i in 0..avail {
+            render[s0 + i] += samples[i];
+        }
+        if wt_cfg.soft_clip {
+            for slot in &mut render[s0..s0 + avail] {
+                if !slot.is_finite() || slot.abs() > SOFT_CLIP_THRESHOLD {
+                    *slot = transparent_soft_clip(*slot);
+                }
+            }
+        }
+    }
+
+    // Mix DirectAudio items (e.g. OpenUtau $direct=True or external third-party resampler WAVs)
+    // with standalone P0-1/P0-2/P0-3 parity (voicing-gated zero-drift phase lock, segmented
+    // envelope + p2/p3==0 edge de-click, bidirectional correlation-adaptive crossfade, and
+    // threshold-transparent soft-clip) without ducking the Melos phrase.
+    for (span_idx, span) in layout.spans.iter().enumerate() {
         if !span.is_direct_audio {
             continue;
         }
@@ -1025,28 +1464,119 @@ where
         let PhraseStepKind::DirectAudio { wav_path } = &step.kind else {
             continue;
         };
-        let buf = read_wav_with_target_rate(wav_path, Some(sample_rate)).map_err(|e| {
-            format!(
-                "Failed to read DirectAudio WAV '{}': {e}",
-                wav_path.display()
-            )
-        })?;
+        let buf = match read_wav_with_target_rate(wav_path, Some(sample_rate)) {
+            Ok(b) => b,
+            Err(e) if steps.len() > 1 => {
+                tracing::warn!(
+                    "DirectAudio WAV '{}' unreadable in multi-note phrase ({e}); substituting {:.1}ms silence.",
+                    wav_path.display(),
+                    span.dur_ms
+                );
+                continue;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to read DirectAudio WAV '{}': {e}",
+                    wav_path.display()
+                ));
+            }
+        };
         let stp_samples = (step.stp_ms * sr_f / 1000.0).round() as isize;
         let s0 = span.start_sample.min(total_samples);
         let s1 = span.end_sample.min(total_samples);
+        let step_len = s1.saturating_sub(s0);
+        if step_len == 0 {
+            continue;
+        }
 
-        for (offset, dst_slot) in render[s0..s1].iter_mut().enumerate() {
-            let local_i = ((s0 + offset) - span.start_sample) as isize;
-            let src_i = local_i + stp_samples;
-            if src_i >= 0 && (src_i as usize) < buf.samples.len() {
-                let pos_ms = (local_i as f64) * 1000.0 / sr_f;
-                let gain = span.envelope.evaluate_gain(pos_ms, span.dur_ms);
-                *dst_slot += buf.samples[src_i as usize] * (gain as f32);
+        let prev_rendered_end = layout.spans[..span_idx]
+            .iter()
+            .filter(|sp| sp.is_mel_note || sp.is_direct_audio)
+            .map(|sp| sp.end_sample)
+            .max()
+            .unwrap_or(0)
+            .min(total_samples);
+        let next_mel_span = layout.spans[(span_idx + 1)..]
+            .iter()
+            .find(|sp| sp.is_mel_note && sp.end_sample > sp.start_sample);
+        let next_mel_rel = next_mel_span
+            .map(|sp| sp.start_sample.min(total_samples).saturating_sub(s0))
+            .unwrap_or(step_len)
+            .min(step_len);
+
+        let exist_ovr_len = prev_rendered_end
+            .saturating_sub(s0)
+            .min(step_len)
+            .min(next_mel_rel);
+        let lag = if wt_cfg.phase_lock && exist_ovr_len > 0 {
+            compute_voicing_gated_phase_lag(
+                &render[s0..s0 + exist_ovr_len],
+                &buf.samples,
+                stp_samples,
+                span.envelope.ovr_ms,
+                sample_rate,
+            )
+        } else {
+            0
+        };
+
+        let note_buf = render_note_with_segmented_envelope(
+            &buf.samples,
+            stp_samples + lag,
+            step_len,
+            span.dur_ms,
+            sample_rate,
+            &span.envelope,
+            wt_cfg.edge_declick,
+        );
+
+        if let Some(next_sp) = next_mel_span.filter(|_| {
+            next_mel_rel >= exist_ovr_len && next_mel_rel > 0 && next_mel_rel < step_len
+        }) {
+            mix_note_with_adaptive_crossfade(
+                &mut render[s0..s0 + next_mel_rel],
+                &note_buf[..next_mel_rel],
+                exist_ovr_len,
+                span.envelope.ovr_ms,
+                span.dur_ms,
+                sample_rate,
+                &span.envelope,
+                wt_cfg.crossfade_mode,
+            );
+            let tail_len = step_len - next_mel_rel;
+            let mut tail_dst = note_buf[next_mel_rel..].to_vec();
+            mix_note_with_adaptive_crossfade(
+                &mut tail_dst,
+                &render[s0 + next_mel_rel..s1],
+                tail_len,
+                next_sp.envelope.ovr_ms,
+                next_sp.dur_ms,
+                sample_rate,
+                &next_sp.envelope,
+                wt_cfg.crossfade_mode,
+            );
+            render[s0 + next_mel_rel..s1].copy_from_slice(&tail_dst);
+        } else {
+            mix_note_with_adaptive_crossfade(
+                &mut render[s0..s1],
+                &note_buf,
+                exist_ovr_len,
+                span.envelope.ovr_ms,
+                span.dur_ms,
+                sample_rate,
+                &span.envelope,
+                wt_cfg.crossfade_mode,
+            );
+        }
+
+        if wt_cfg.soft_clip {
+            for slot in &mut render[s0..s1] {
+                if !slot.is_finite() || slot.abs() > SOFT_CLIP_THRESHOLD {
+                    *slot = transparent_soft_clip(*slot);
+                }
             }
         }
     }
-
-    apply_volume_and_peak_limit(&mut render, 100.0, peak_limit);
 
     Ok(PhraseRenderResult {
         waveform: render,
@@ -1092,6 +1622,7 @@ mod tests {
             cut_r: 6174,
             scale: 0.5,
             p_gain: 1.25,
+            p_strength: Some(85),
             volume: 95.0,
             a_mod: 20,
             hg: 15,
@@ -1105,18 +1636,39 @@ mod tests {
                 new_end: 0.14,
                 seed: 777,
             }),
+            fingerprint: SidecarConfigFingerprint::default(),
         };
 
         save_note_sidecar(&sidecar_path, &note).unwrap();
-        let loaded = load_note_sidecar(&sidecar_path).unwrap().unwrap();
+        let loaded = load_note_sidecar_with_fingerprint(
+            &sidecar_path,
+            Some(SidecarConfigFingerprint::default()),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(loaded.mel_render.shape(), &[n_mels, n_frames]);
         assert_abs_diff_eq!(loaded.scale, 0.5, epsilon = 1e-12);
         assert_abs_diff_eq!(loaded.p_gain, 1.25, epsilon = 1e-12);
+        assert_eq!(loaded.p_strength, Some(85));
         assert_eq!(loaded.cut_l, 882);
         assert_eq!(loaded.a_mod, 20);
         assert_eq!(loaded.hg, 15);
         assert_eq!(loaded.fry_ctx.as_ref().unwrap().seed, 777);
         assert_abs_diff_eq!(loaded.a_mod_pitch[0], 70.0, epsilon = 1e-12);
+
+        // Mismatched config fingerprint -> rejected cleanly
+        let mismatched_fp = SidecarConfigFingerprint {
+            hop_size: 256,
+            ..SidecarConfigFingerprint::default()
+        };
+        assert!(load_note_sidecar_with_fingerprint(&sidecar_path, Some(mismatched_fp)).is_err());
+
+        // Stub WAV exact check vs non-zero short external WAV
+        write_stub_wav(&wav_path, 44_100).unwrap();
+        assert!(is_melos_stub_wav(&wav_path));
+        let ext_short = dir.path().join("ext_short.wav");
+        write_wav(&ext_short, &AudioBuffer::new(vec![0.1_f32; 64], 44_100, 1)).unwrap();
+        assert!(!is_melos_stub_wav(&ext_short));
 
         // Corrupt bytes -> rejected cleanly
         let mut raw = fs::read(&sidecar_path).unwrap();
@@ -1130,9 +1682,14 @@ mod tests {
 
         // Truncated file claiming huge (512, 200_000) header must fail immediately without OOM
         let dos_path = dir.path().join("dos.wav.melos");
-        let mut fake = Vec::with_capacity(86);
+        let mut fake = Vec::with_capacity(108);
         fake.extend_from_slice(MELOS_NOTE_MAGIC);
         fake.extend_from_slice(&MELOS_NOTE_VERSION.to_le_bytes());
+        fake.extend_from_slice(&44_100u32.to_le_bytes());
+        fake.extend_from_slice(&512u32.to_le_bytes());
+        fake.extend_from_slice(&128u32.to_le_bytes());
+        fake.extend_from_slice(&128u32.to_le_bytes());
+        fake.extend_from_slice(&2048u32.to_le_bytes());
         fake.extend_from_slice(&(512u32).to_le_bytes());
         fake.extend_from_slice(&(200_000u32).to_le_bytes());
         fake.extend_from_slice(&0.0_f64.to_le_bytes());
@@ -1144,7 +1701,7 @@ mod tests {
         fake.extend_from_slice(&0u64.to_le_bytes());
         fake.extend_from_slice(&0i32.to_le_bytes());
         fake.extend_from_slice(&0i32.to_le_bytes());
-        fake.extend_from_slice(&[0u8, 0u8]);
+        fake.extend_from_slice(&[0u8, 0u8, 255u8, 0u8]);
         fs::write(&dos_path, &fake).unwrap();
         assert!(load_note_sidecar(&dos_path).is_err());
     }

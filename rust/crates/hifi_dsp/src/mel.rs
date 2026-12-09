@@ -257,13 +257,13 @@ impl MelSpectrogram {
     pub fn hann_cache_len(&self) -> usize {
         self.hann_cache
             .lock()
-            .expect("hann cache lock")
+            .unwrap_or_else(|e| e.into_inner())
             .entries
             .len()
     }
 
     fn get_window(&self, win_size_new: usize) -> Arc<Vec<f32>> {
-        let mut cache = self.hann_cache.lock().expect("hann cache lock");
+        let mut cache = self.hann_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.get_or_insert(win_size_new)
     }
 
@@ -282,7 +282,8 @@ impl MelSpectrogram {
             });
         }
 
-        let factor = 2.0_f64.powf(key_shift / 12.0);
+        let key_shift_clamped = key_shift.clamp(-24.0, 24.0);
+        let factor = 2.0_f64.powf(key_shift_clamped / 12.0);
         let n_fft_new = (self.config.n_fft as f64 * factor).round_ties_even() as isize;
         let win_size_new = (self.config.win_size as f64 * factor).round_ties_even() as isize;
         let hop_length = (self.config.hop_length as f64 * speed).round_ties_even() as isize;
@@ -315,10 +316,7 @@ impl MelSpectrogram {
         }
 
         if y_padded.len() < n_fft_u {
-            return Err(DspError::SignalTooShort {
-                actual: y_padded.len(),
-                minimum: n_fft_u,
-            });
+            y_padded.resize(n_fft_u, 0.0);
         }
 
         let n_frames = (y_padded.len() - n_fft_u) / hop_u + 1;

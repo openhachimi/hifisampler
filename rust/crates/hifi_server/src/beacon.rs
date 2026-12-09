@@ -4,14 +4,18 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+pub const BEACON_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LocatorBeacon {
+    pub product: String,
+    pub schema: u32,
+    pub version: String,
     pub server_root: String,
-    pub python_exe: String,
-    pub script_path: String,
     pub server_exe: String,
     pub port: u16,
     pub managed: bool,
+    pub pid: u32,
 }
 
 /// Resolve the current user's home directory across Windows and POSIX.
@@ -47,22 +51,7 @@ pub fn default_beacon_path() -> Option<PathBuf> {
     home_dir().map(|h| h.join(".melos").join("server.json"))
 }
 
-pub fn resolve_venv_python(root: &Path) -> Option<PathBuf> {
-    let candidates = if cfg!(windows) {
-        [
-            root.join("env").join("python.exe"),
-            root.join(".venv").join("Scripts").join("python.exe"),
-        ]
-    } else {
-        [
-            root.join("env").join("bin").join("python"),
-            root.join(".venv").join("bin").join("python"),
-        ]
-    };
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-/// Atomically write `~/.melos/server.json`.
+/// Atomically write `~/.melos/server.json` (schema v2, Melos-only, zero Python/Hifisampler fields).
 /// Note: Intentionally preserved on shutdown so copied clients can discover `server_root`.
 pub fn write_locator_beacon(
     server_root: &Path,
@@ -97,23 +86,16 @@ pub fn write_locator_beacon_to(
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let py_exe = resolve_venv_python(server_root)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let py_script = server_root.join("hifiserver.py");
-    let script_path = if py_script.is_file() {
-        py_script.to_string_lossy().into_owned()
-    } else {
-        current_exe.clone()
-    };
 
     let payload = LocatorBeacon {
+        product: "melos".to_string(),
+        schema: BEACON_SCHEMA_VERSION,
+        version: env!("CARGO_PKG_VERSION").to_string(),
         server_root: server_root.to_string_lossy().into_owned(),
-        python_exe: py_exe,
-        script_path,
         server_exe: current_exe,
         port,
         managed,
+        pid: std::process::id(),
     };
 
     let json_text = serde_json::to_string_pretty(&payload).map_err(std::io::Error::other)?;
@@ -148,15 +130,20 @@ mod tests {
     #[test]
     fn atomic_beacon_write_contains_all_required_fields() {
         let dir =
-            std::env::temp_dir().join(format!("hifi_beacon_test_{}", Uuid::new_v4().simple()));
+            std::env::temp_dir().join(format!("melos_beacon_test_{}", Uuid::new_v4().simple()));
         let beacon_path = dir.join(".melos").join("server.json");
         write_locator_beacon_to(&beacon_path, &dir, 8999, true).unwrap();
 
         let text = fs::read_to_string(&beacon_path).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            parsed.get("product").and_then(|v| v.as_str()),
+            Some("melos")
+        );
+        assert_eq!(parsed.get("schema").and_then(|v| v.as_u64()), Some(2));
         assert!(parsed.get("server_root").is_some());
-        assert!(parsed.get("python_exe").is_some());
-        assert!(parsed.get("script_path").is_some());
+        assert!(parsed.get("server_exe").is_some());
+        assert!(parsed.get("python_exe").is_none());
         assert_eq!(parsed.get("port").and_then(|v| v.as_u64()), Some(8999));
         assert_eq!(parsed.get("managed").and_then(|v| v.as_bool()), Some(true));
 

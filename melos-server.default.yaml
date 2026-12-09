@@ -1,0 +1,35 @@
+# Melos Default Server Configuration
+# Copy melos-server.default.yaml -> melos-server.yaml to customize settings (upgrade-safe).
+version: 0.2.2
+
+model:
+  vocoder_path: "./pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx"
+  model_type: "onnx"
+  hnsep_model_path: "./hnsep/vr/model.onnx"
+
+audio:
+  sample_rate: 44100
+  win_size: 2048
+  hop_size: 512
+  origin_hop_size: 128
+  n_mels: 128
+  n_fft: 2048
+  mel_fmin: 40
+  mel_fmax: 16000
+
+processing:
+  wave_norm: true
+  trim_silence: true
+  silence_threshold: -52.0
+  loop_mode: true
+  auto_vocal_fry: true
+  peak_limit: 1.0
+  fill: 6
+
+performance:
+  max_workers: 2
+  device: "auto"
+  # Optional override for HN-SEP device ("auto" follows device; set "cpu" on older integrated GPUs if desired)
+  hnsep_device: "auto"
+  fp16: false
+  idle_timeout: 0

@@ -17,7 +17,9 @@ pub mod runtime;
 pub mod session;
 pub mod vocoder;
 
-pub use device::{DevicePreference, ExecutionProvider, SessionConfig};
+pub use device::{
+    detect_high_performance_dml_device_id, DevicePreference, ExecutionProvider, SessionConfig,
+};
 pub use error::OnnxError;
 pub use hnsep::{resolve_hnsep_path, HnsepConfig, HnsepSession, DEFAULT_HNSEP_ONNX_PATHS};
 pub use loader::{resolve_ort_library_candidates, resolve_ort_library_path};
@@ -123,14 +125,32 @@ mod tests {
             ..SessionConfig::default()
         };
 
-        // DirectML and CPU share identical `(physical / workers_hint).max(1)` scaling.
+        // Serialized GPU EPs receive full physical intra-op threads (not starved by workers_hint),
+        // while CPUExecutionProvider divides physical cores across concurrent HTTP workers.
         assert_eq!(
             cfg_w1.effective_intra_op_threads(&ExecutionProvider::DirectMl),
             cfg_w1.effective_intra_op_threads(&ExecutionProvider::Cpu)
         );
-        assert_eq!(
-            cfg_w2.effective_intra_op_threads(&ExecutionProvider::DirectMl),
-            cfg_w2.effective_intra_op_threads(&ExecutionProvider::Cpu)
+        assert!(
+            cfg_w2.effective_intra_op_threads(&ExecutionProvider::DirectMl)
+                >= cfg_w2.effective_intra_op_threads(&ExecutionProvider::Cpu)
         );
+
+        let cands = resolve_ort_library_candidates(None);
+        for c in &cands {
+            let low = c.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            assert!(
+                !low.contains("\\system32\\onnxruntime.dll"),
+                "leaked System32 ORT: {low}"
+            );
+            assert_ne!(low, "onnxruntime.dll");
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(dev_id) = detect_high_performance_dml_device_id() {
+                assert!(dev_id >= 0);
+            }
+        }
     }
 }

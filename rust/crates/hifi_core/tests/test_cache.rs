@@ -5,7 +5,7 @@ use hifi_core::{
     AudioBuffer, CacheError, CacheManager, HifiBinHeader, DEFAULT_SAMPLE_RATE, HEADER_SIZE,
     HIFIBIN_MAGIC, HIFIBIN_VERSION,
 };
-use ndarray::{Array0, Array2};
+use ndarray::Array2;
 use std::fs::{self, File};
 use std::io::Write;
 use std::sync::Arc;
@@ -34,8 +34,8 @@ fn test_header_endianness_matches_python_struct() {
     let header = HifiBinHeader::new(128, 50, 0.75);
     let bytes = header.to_bytes();
 
-    // Magic: b"HIFIBIN1"
-    assert_eq!(&bytes[0..8], b"HIFIBIN1");
+    // Magic: b"MELOSBN1"
+    assert_eq!(&bytes[0..8], b"MELOSBN1");
     // Version: 1 as u32 LE -> [0x01, 0x00, 0x00, 0x00]
     assert_eq!(&bytes[8..12], &[1, 0, 0, 0]);
     // Rows: 128 as u32 LE -> [0x80, 0x00, 0x00, 0x00]
@@ -191,34 +191,33 @@ fn test_corrupted_header_detection() {
 }
 
 #[test]
-fn test_legacy_npz_fallback() {
+fn test_melos_strict_isolation_rejects_legacy_hifibin_and_npz_and_supports_appdata_fallback() {
     let dir = tempdir().unwrap();
-    let bin_path = dir.path().join("song.hifi.bin");
+    let bin_path = dir.path().join("song.melos.bin");
+    let legacy_hifi_path = dir.path().join("song.hifi.bin");
     let npz_path = dir.path().join("song.hifi.npz");
 
-    // Write a genuine .npz archive using ndarray_npy
-    let mel = Array2::from_shape_vec((128, 16), vec![0.42f32; 128 * 16]).unwrap();
-    let scale: Array0<f64> = Array0::from_elem((), 0.95f64);
+    // Write legacy HIFIBIN1 & .npz files: Melos must strictly ignore `.npz` and reject `HIFIBIN1` magic
+    let mut legacy_hdr = HifiBinHeader::new(128, 4, 1.0).to_bytes();
+    legacy_hdr[0..8].copy_from_slice(b"HIFIBIN1");
+    fs::write(&legacy_hifi_path, legacy_hdr).unwrap();
+    fs::write(&npz_path, b"PK\x03\x04_legacy_npz").unwrap();
 
-    {
-        let file = File::create(&npz_path).unwrap();
-        let mut npz = ndarray_npy::NpzWriter::new(file);
-        npz.add_array("mel_origin", &mel).unwrap();
-        npz.add_array("scale", &scale).unwrap();
-        npz.finish().unwrap();
-    }
+    assert!(matches!(
+        load_cache(&legacy_hifi_path, None),
+        Err(CacheError::InvalidMagic(_))
+    ));
+    assert!(load_cache(&bin_path, None).unwrap().is_none());
 
-    assert!(npz_path.exists());
-    assert!(!bin_path.exists());
-
-    // Requesting song.hifi.bin should automatically find song.hifi.npz
-    let loaded = load_cache(&bin_path, None)
-        .expect("Failed to load legacy npz fallback")
-        .expect("Expected Some(CachedFeatures)");
-
-    assert_eq!(loaded.mel_origin.shape(), &[128, 16]);
-    assert_relative_eq!(loaded.scale, 0.95, epsilon = 1e-6);
-    assert_relative_eq!(loaded.mel_origin[[0, 0]], 0.42, epsilon = 1e-6);
+    // Read-only fallback cache test via MELOS_CACHE_DIR
+    let fb_dir = dir.path().join("user_melos_cache");
+    let fb_path = {
+        std::env::set_var("MELOS_CACHE_DIR", &fb_dir);
+        let p = hifi_core::melos_fallback_cache_path(&bin_path).unwrap();
+        std::env::remove_var("MELOS_CACHE_DIR");
+        p
+    };
+    assert!(fb_path.starts_with(&fb_dir));
 }
 
 #[test]
@@ -283,23 +282,15 @@ fn test_cache_manager_stat_sig_invalidation_and_npz_non_finite_scale() {
     }
     assert!(cm.load_wav_cache(&wav_path).is_none());
 
-    // resolve_feature_cache_paths falls back to .npz when .bin absent
+    // resolve_feature_cache_paths never falls back to .npz and uses .melos.bin
     fs::remove_file(&bin_path).unwrap();
-    let scale_nan = Array0::from_elem((), f64::NAN);
-    {
-        let file = File::create(&npz_path).unwrap();
-        let mut npz = ndarray_npy::NpzWriter::new(file);
-        npz.add_array("mel_origin", &mel).unwrap();
-        npz.add_array("scale", &scale_nan).unwrap();
-        npz.finish().unwrap();
-    }
+    fs::write(&npz_path, b"legacy_npz_ignored").unwrap();
     let (read_p, write_p) = resolve_feature_cache_paths(&bin_path);
-    assert_eq!(read_p, npz_path);
+    assert_eq!(read_p, bin_path);
     assert_eq!(write_p, bin_path);
-    assert!(matches!(
-        load_cache(&bin_path, None),
-        Err(CacheError::NonFiniteScale(_))
-    ));
+    let (bare_r, bare_w) = resolve_feature_cache_paths(&dir.path().join("voice_Hb100"));
+    assert!(bare_r.to_string_lossy().ends_with(".melos.bin"));
+    assert_eq!(bare_r, bare_w);
 }
 
 #[test]

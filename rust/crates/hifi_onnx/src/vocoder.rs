@@ -178,6 +178,7 @@ const VOCODER_CHUNK_SEARCH_RADIUS: usize = 128;
 const VOCODER_CHUNK_HALF_OVERLAP_FRAMES: usize = 4;
 const VOCODER_CHUNK_CONTEXT_FRAMES: usize = 16;
 const VOCODER_MIN_TAIL_FRAMES: usize = 256;
+const MAX_VOCODER_FRAMES: usize = 160_000;
 
 fn compute_vocoder_chunk_splits(mel_frames_by_bins: ArrayView2<'_, f32>) -> Vec<usize> {
     let frames = mel_frames_by_bins.nrows();
@@ -270,7 +271,10 @@ where
             Some(h) => h,
             None => {
                 if in_frames == 0 || chunk_wav.is_empty() || chunk_wav.len() % in_frames != 0 {
-                    return run_window(mel, f0);
+                    return Err(OnnxError::ShapeMismatch {
+                        expected: format!("chunk waveform divisible by {in_frames} frames"),
+                        actual: format!("{} samples", chunk_wav.len()),
+                    });
                 }
                 let h = chunk_wav.len() / in_frames;
                 hop_samples_opt = Some(h);
@@ -280,7 +284,13 @@ where
         };
 
         if chunk_wav.len() != in_frames * hop_samples {
-            return run_window(mel, f0);
+            return Err(OnnxError::ShapeMismatch {
+                expected: format!(
+                    "{} samples ({in_frames} * {hop_samples})",
+                    in_frames * hop_samples
+                ),
+                actual: format!("{} samples", chunk_wav.len()),
+            });
         }
 
         let trim_l = (valid_start - in_start) * hop_samples;
@@ -373,6 +383,13 @@ impl VocoderSession {
             return Err(OnnxError::ShapeMismatch {
                 expected: format!("[1, T>0, {}]", self.n_mels),
                 actual: format!("[{batch}, {frames}, {mel_bins}]"),
+            });
+        }
+        if frames > MAX_VOCODER_FRAMES {
+            return Err(OnnxError::InvalidInput {
+                message: format!(
+                    "vocoder frame count {frames} exceeds safety limit ({MAX_VOCODER_FRAMES})"
+                ),
             });
         }
         if mel_bins != self.n_mels {

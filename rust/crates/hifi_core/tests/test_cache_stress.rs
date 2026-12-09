@@ -36,12 +36,6 @@ fn get_python_path() -> PathBuf {
     PathBuf::from(if cfg!(windows) { "python" } else { "python3" })
 }
 
-fn get_repo_root() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest_dir.join("../../..");
-    root.canonicalize().unwrap_or(root)
-}
-
 // =========================================================================
 // 1. Bit-for-bit Header Packing (<8sIIId) vs Python struct.pack
 // =========================================================================
@@ -72,10 +66,10 @@ fn test_stress_header_packing_bit_for_bit_vs_python() {
         let rust_bytes = header.to_bytes();
         assert_eq!(rust_bytes.len(), 28);
 
-        // Python struct.pack("<8sIIId", b"HIFIBIN1", 1, rows, cols, scale)
+        // Python struct.pack("<8sIIId", b"MELOSBN1", 1, rows, cols, scale)
         let py_code = format!(
             "import struct, sys; \
-             b = struct.pack('<8sIIId', b'HIFIBIN1', 1, {}, {}, {}); \
+             b = struct.pack('<8sIIId', b'MELOSBN1', 1, {}, {}, {}); \
              sys.stdout.buffer.write(b)",
             rows, cols, scale
         );
@@ -118,33 +112,29 @@ fn test_stress_header_packing_bit_for_bit_vs_python() {
 // =========================================================================
 
 #[test]
-fn test_stress_cross_language_python_writes_rust_reads() {
+fn test_stress_cross_language_python_struct_writes_melosbn1_rust_reads() {
     let python = get_python_path();
-    let repo_root = get_repo_root();
     let dir = tempdir().unwrap();
-    let cache_path = dir.path().join("py_produced.hifi.bin");
+    let cache_path = dir.path().join("py_produced.melos.bin");
 
     let rows = 128;
     let cols = 75;
     let scale = 0.6180339887;
 
-    // Use Python util.cache_manager to write .hifi.bin with exact dyadic floats
     let py_script = format!(
-        "import sys, os; \
-         sys.path.insert(0, r'{}'); \
+        "import struct; \
          import numpy as np; \
-         from util.cache_manager import cache_manager; \
          rows, cols = {}, {}; \
          r = np.arange(rows, dtype=np.float32).reshape(rows, 1); \
          c = np.arange(cols, dtype=np.float32).reshape(1, cols); \
-         mel = ((r * 64.0 + c - 2048.0) / 16.0).astype(np.float32); \
-         cache_manager.save_features_cache(r'{}', {{'mel_origin': mel, 'scale': {}}}); \
+         mel = np.ascontiguousarray(((r * 64.0 + c - 2048.0) / 16.0), dtype='<f4'); \
+         hdr = struct.pack('<8sIIId', b'MELOSBN1', 1, rows, cols, {}); \
+         open(r'{}', 'wb').write(hdr + mel.tobytes()); \
          print('SAVED')",
-        repo_root.display(),
         rows,
         cols,
+        scale,
         cache_path.display(),
-        scale
     );
 
     let output = Command::new(&python)
@@ -159,7 +149,6 @@ fn test_stress_cross_language_python_writes_rust_reads() {
     );
     assert!(cache_path.exists());
 
-    // Load with Rust
     let loaded = load_cache(&cache_path, None)
         .expect("Rust load_cache failed")
         .expect("Expected Some(CachedFeatures)");
@@ -167,30 +156,20 @@ fn test_stress_cross_language_python_writes_rust_reads() {
     assert_eq!(loaded.mel_origin.shape(), &[rows, cols]);
     assert_relative_eq!(loaded.scale, scale, epsilon = 1e-12);
 
-    // Verify values against analytical dyadic formula: exact bit equivalence
     for r in 0..rows {
         for c in 0..cols {
             let expected = (r as f32 * 64.0 + c as f32 - 2048.0) / 16.0;
             let actual = loaded.mel_origin[[r, c]];
-            assert_eq!(
-                actual.to_bits(),
-                expected.to_bits(),
-                "Exact bit equivalence at [{}, {}]: expected {}, got {}",
-                r,
-                c,
-                expected,
-                actual
-            );
+            assert_eq!(actual.to_bits(), expected.to_bits());
         }
     }
 }
 
 #[test]
-fn test_stress_cross_language_rust_writes_python_reads() {
+fn test_stress_cross_language_rust_writes_melosbn1_python_reads() {
     let python = get_python_path();
-    let repo_root = get_repo_root();
     let dir = tempdir().unwrap();
-    let cache_path = dir.path().join("rust_produced.hifi.bin");
+    let cache_path = dir.path().join("rust_produced.melos.bin");
 
     let rows = 128;
     let cols = 64;
@@ -204,25 +183,18 @@ fn test_stress_cross_language_rust_writes_python_reads() {
     }
     let mel = Array2::from_shape_vec((rows, cols), data).unwrap();
 
-    // Save with Rust
     save_cache(&cache_path, &mel, scale).expect("Rust save_cache failed");
     assert!(cache_path.exists());
 
-    // Python reads and asserts exact equality
     let py_script = format!(
-        "import sys, os; \
-         sys.path.insert(0, r'{}'); \
-         import numpy as np; \
-         from util.cache_manager import cache_manager; \
-         loaded = cache_manager.load_features_cache(r'{}'); \
-         assert loaded is not None, 'Python failed to load cache'; \
-         mel = loaded['mel_origin']; \
-         assert mel.shape == ({}, {}), f'Wrong shape: {{mel.shape}}'; \
-         assert mel.dtype == np.float32, f'Wrong dtype: {{mel.dtype}}'; \
-         scale = loaded['scale']; \
-         assert abs(scale - {}) < 1e-9, f'Wrong scale: {{scale}}'; \
+        "import struct, numpy as np; \
+         raw = open(r'{}', 'rb').read(); \
+         magic, ver, r, c, sc = struct.unpack('<8sIIId', raw[:28]); \
+         assert magic == b'MELOSBN1' and ver == 1; \
+         mel = np.frombuffer(raw[28:], dtype='<f4').reshape(r, c); \
+         assert mel.shape == ({}, {}); \
+         assert abs(sc - {}) < 1e-9; \
          print('VERIFIED')",
-        repo_root.display(),
         cache_path.display(),
         rows,
         cols,
@@ -246,13 +218,10 @@ fn test_stress_cross_language_rust_writes_python_reads() {
 }
 
 #[test]
-fn test_stress_non_contiguous_rust_array_saved_and_read_by_python() {
-    let python = get_python_path();
-    let repo_root = get_repo_root();
+fn test_stress_non_contiguous_rust_array_saved_and_read() {
     let dir = tempdir().unwrap();
-    let cache_path = dir.path().join("strided.hifi.bin");
+    let cache_path = dir.path().join("strided.melos.bin");
 
-    // Create a 256x128 array and slice it to 128x64 with non-contiguous strides
     let big_rows = 256;
     let big_cols = 128;
     let mut data = Vec::with_capacity(big_rows * big_cols);
@@ -263,45 +232,23 @@ fn test_stress_non_contiguous_rust_array_saved_and_read_by_python() {
     let sliced = big_arr.slice(s![..;2, ..;2]).to_owned(); // 128x64
 
     save_cache(&cache_path, &sliced, 1.25).expect("Save strided cache failed");
-
-    let py_script = format!(
-        "import sys; \
-         sys.path.insert(0, r'{}'); \
-         from util.cache_manager import cache_manager; \
-         loaded = cache_manager.load_features_cache(r'{}'); \
-         assert loaded is not None; \
-         assert loaded['mel_origin'].shape == (128, 64); \
-         assert loaded['scale'] == 1.25; \
-         assert loaded['mel_origin'][0, 0] == 0.0; \
-         assert loaded['mel_origin'][1, 0] == 2 * 128 * 0.05; \
-         print('STRIDED_OK')",
-        repo_root.display(),
-        cache_path.display()
-    );
-
-    let output = Command::new(&python)
-        .args(["-c", &py_script])
-        .output()
-        .expect("Failed to verify non-contiguous array in Python");
-
-    assert!(
-        output.status.success(),
-        "Python check failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let loaded = load_cache(&cache_path, None).unwrap().unwrap();
+    assert_eq!(loaded.mel_origin.shape(), &[128, 64]);
+    assert_eq!(loaded.scale, 1.25);
+    assert_eq!(loaded.mel_origin[[0, 0]], 0.0);
+    assert_eq!(loaded.mel_origin[[1, 0]], 2.0 * 128.0 * 0.05);
 }
 
 // =========================================================================
-// 3. Legacy .npz Reading & Transparent Fallback
+// 3. Strict Isolation from Legacy Hifisampler .npz / HIFIBIN1
 // =========================================================================
 
 #[test]
-fn test_stress_legacy_npz_variants_generated_by_python() {
+fn test_stress_legacy_npz_and_hifibin1_strictly_ignored_by_melos() {
     let python = get_python_path();
     let dir = tempdir().unwrap();
 
-    // 1. Python writes npz with 0-D float64 scale
-    let npz1_bin_target = dir.path().join("case1.hifi.bin");
+    let melos_target = dir.path().join("case1.melos.bin");
     let npz1_file = dir.path().join("case1.hifi.npz");
     let py1 = format!(
         "import numpy as np; \
@@ -311,52 +258,11 @@ fn test_stress_legacy_npz_variants_generated_by_python() {
     );
     Command::new(&python).args(["-c", &py1]).status().unwrap();
 
-    let loaded1 = load_cache(&npz1_bin_target, None)
-        .expect("load_cache failed for case1")
-        .expect("case1 returned None");
-    assert_eq!(loaded1.mel_origin.shape(), &[128, 16]);
-    assert_relative_eq!(loaded1.scale, 0.77, epsilon = 1e-6);
-
-    // 2. Python writes npz with 0-D float32 scale
-    let npz2_bin_target = dir.path().join("case2.hifi.bin");
-    let npz2_file = dir.path().join("case2.hifi.npz");
-    let py2 = format!(
-        "import numpy as np; \
-         mel = np.full((128, 20), 0.5, dtype=np.float32); \
-         np.savez(r'{}', mel_origin=mel, scale=np.float32(0.55))",
-        npz2_file.display()
-    );
-    Command::new(&python).args(["-c", &py2]).status().unwrap();
-
-    let loaded2 = load_cache(&npz2_bin_target, None)
-        .expect("load_cache failed for case2")
-        .expect("case2 returned None");
-    assert_eq!(loaded2.mel_origin.shape(), &[128, 20]);
-    assert_relative_eq!(loaded2.scale, 0.55, epsilon = 1e-5);
-
-    // 3. Python writes npz with 1-D array scale
-    let npz3_bin_target = dir.path().join("case3.hifi.bin");
-    let npz3_file = dir.path().join("case3.hifi.npz");
-    let py3 = format!(
-        "import numpy as np; \
-         mel = np.full((128, 24), 0.7, dtype=np.float32); \
-         np.savez(r'{}', mel_origin=mel, scale=np.array([0.91], dtype=np.float64))",
-        npz3_file.display()
-    );
-    Command::new(&python).args(["-c", &py3]).status().unwrap();
-
-    let loaded3 = load_cache(&npz3_bin_target, None)
-        .expect("load_cache failed for case3")
-        .expect("case3 returned None");
-    assert_eq!(loaded3.mel_origin.shape(), &[128, 24]);
-    assert_relative_eq!(loaded3.scale, 0.91, epsilon = 1e-6);
-
-    // 4. Direct load of .npz file (passed as path without .bin)
-    let loaded_direct = load_cache(&npz1_file, None)
-        .expect("Direct npz load failed")
-        .expect("Direct npz load returned None");
-    assert_eq!(loaded_direct.mel_origin.shape(), &[128, 16]);
-    assert_relative_eq!(loaded_direct.scale, 0.77, epsilon = 1e-6);
+    assert!(load_cache(&melos_target, None).unwrap().is_none());
+    assert!(matches!(
+        load_cache(&npz1_file, None),
+        Err(CacheError::InvalidMagic(_))
+    ));
 }
 
 // =========================================================================

@@ -2,10 +2,12 @@ use crate::args::is_null_output;
 use crate::cache_locks::{hnsep_disk_cache_path, HnsepCache};
 use crate::config::ServerConfig;
 use crate::phrase_mgr::{
-    cleanup_legacy_whd_dat, is_sidecar_fresh_for_wav, load_note_sidecar, normalize_path_key,
+    cleanup_legacy_whd_dat, compute_resampler_args_hash, is_melos_stub_wav,
+    is_sidecar_fresh_for_wav, load_note_sidecar_with_fingerprint, normalize_path_key,
     note_sidecar_path, save_note_sidecar, synthesize_phrase_steps, write_stub_wav, NotePrepCache,
-    PhraseBatchRequest, PhraseSessionStore, PhraseStepKind, PhraseStepRecord, PreparedNote,
-    WavtoolStepRequest, MAX_PHRASE_DURATION_MS,
+    PhraseBatchRequest, PhraseLufsConfig, PhraseRenderResult, PhraseSessionStore, PhraseStepKind,
+    PhraseStepRecord, PreparedNote, SidecarConfigFingerprint, WavtoolStepRequest,
+    MAX_PHRASE_DURATION_MS,
 };
 use crate::resampler::{
     build_feature_cache_path, OnnxRunner, ResampleEngine, ResampleError, ResampleJob,
@@ -14,9 +16,9 @@ use crate::stats::{ResampleStats, StatsCollector};
 use hifi_core::audio::{
     read_wav_with_target_rate, resolve_audio_path, write_wav, AudioBuffer, AudioError,
 };
-use hifi_core::cache::{CacheManager, CachedFeatures};
+use hifi_core::cache::{stat_sig, CacheManager, CachedFeatures};
 use hifi_core::utau::{pitch_string_to_cents, UtauFlags};
-use hifi_core::wavtool::WavtoolEnvelope;
+use hifi_core::wavtool::{take_active_standalone_cursor, WavtoolEnvelope};
 use hifi_dsp::{
     apply_tension_and_coupling_with_config, resample_mel_and_pitch, HnsepStft, MelConfig,
     MelSpectrogram, ResampleTimeParams, TensionConfig,
@@ -25,15 +27,24 @@ use hifi_effects::{
     apply_amplitude_modulation, apply_hg_growl, apply_lf_vocal_fry_in_place, apply_scale_inverse,
     apply_volume_and_peak_limit, peak_abs, prepare_vocal_fry_excitation, VocalFryInput,
 };
-use hifi_lufs::{compute_lufs_target_gain, loudness_norm, LoudnessNormOptions};
+use hifi_lufs::{loudness_norm_fast, LoudnessNormOptions};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 const MAX_STEP_DURATION_MS: f64 = 600_000.0;
 const MAX_PHRASE_STEPS: usize = 4_096;
+
+#[derive(serde::Deserialize)]
+struct HnsepYamlMeta {
+    n_fft: Option<usize>,
+    hop_length: Option<usize>,
+}
 
 #[inline]
 fn rms_energy(samples: &[f32]) -> f64 {
@@ -86,17 +97,110 @@ fn validate_step_timing(stp_ms: f64, dur_ms: f64) -> Result<(), ResampleError> {
     Ok(())
 }
 
+struct BackfillTask {
+    note_path: PathBuf,
+    samples: Vec<f32>,
+    expected_gen: u64,
+}
+
+#[derive(Default)]
+struct BackfillShared {
+    pending: Mutex<usize>,
+    cv: Condvar,
+    generations: Mutex<HashMap<String, u64>>,
+}
+
+impl BackfillShared {
+    fn bump_generation(&self, path: &Path) -> u64 {
+        let key = normalize_path_key(path);
+        let mut guard = self.generations.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 4096 && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        let next = guard.get(&key).copied().unwrap_or(0).wrapping_add(1);
+        guard.insert(key, next);
+        next
+    }
+
+    fn current_generation(&self, path: &Path) -> u64 {
+        let key = normalize_path_key(path);
+        self.generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+fn execute_fenced_backfill(
+    task: BackfillTask,
+    sample_rate: u32,
+    cache_manager: &CacheManager,
+    note_prep_cache: &Mutex<NotePrepCache>,
+    shared: &BackfillShared,
+) {
+    let n_lock = cache_manager.get_lock(&task.note_path);
+    let _n_guard = n_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Generation + stub fencing: never overwrite a newer `/phrase/prepare` stub or an external WAV!
+    if shared.current_generation(&task.note_path) != task.expected_gen {
+        return;
+    }
+    if task.note_path.is_file() && !is_melos_stub_wav(&task.note_path) {
+        return;
+    }
+
+    let note_buf = AudioBuffer::new(task.samples, sample_rate, 1);
+    if let Err(e) = write_wav(&task.note_path, &note_buf) {
+        tracing::warn!(
+            "Background stub backfill failed for '{}': {e}",
+            task.note_path.display()
+        );
+        return;
+    }
+    let sidecar = note_sidecar_path(&task.note_path);
+    if sidecar.is_file() {
+        let touch_time = fs::metadata(&task.note_path)
+            .and_then(|m| m.modified())
+            .map(|mt| mt.max(SystemTime::now()))
+            .unwrap_or_else(|_| SystemTime::now());
+        if let Ok(f) = fs::File::options().write(true).open(&sidecar) {
+            let _ = f.set_modified(touch_time);
+        }
+    }
+    let mut cache = note_prep_cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache.mark_backfilled(&task.note_path);
+}
+
 /// Full synthesis pipeline orchestrator backed by `hifi_core`, `hifi_lufs`, `hifi_dsp`,
 /// `hifi_effects`, and an `OnnxRunner`.
 pub struct RealResampleEngine {
     pub config: ServerConfig,
-    pub cache_manager: CacheManager,
+    pub cache_manager: Arc<CacheManager>,
     pub hnsep_cache: HnsepCache,
     pub mel_analyzer: MelSpectrogram,
     pub hnsep_stft: HnsepStft,
     pub onnx: Arc<dyn OnnxRunner>,
-    pub note_prep_cache: Mutex<NotePrepCache>,
+    pub note_prep_cache: Arc<Mutex<NotePrepCache>>,
     pub phrase_sessions: Mutex<PhraseSessionStore>,
+    backfill_shared: Arc<BackfillShared>,
+    backfill_tx: Option<Sender<BackfillTask>>,
+    backfill_worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for RealResampleEngine {
+    fn drop(&mut self) {
+        self.backfill_tx.take();
+        if let Some(handle) = self
+            .backfill_worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl RealResampleEngine {
@@ -113,19 +217,86 @@ impl RealResampleEngine {
         })
         .map_err(|e| format!("Failed to initialize MelSpectrogram: {e}"))?;
 
-        let hnsep_stft = HnsepStft::new(config.n_fft, config.hop_size)
+        let (hnsep_n_fft, hnsep_hop) = Path::new(&config.hnsep_model_path)
+            .parent()
+            .map(|d| d.join("config.yaml"))
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|s| serde_yaml::from_str::<HnsepYamlMeta>(&s).ok())
+            .map(|m| {
+                (
+                    m.n_fft.filter(|&v| v > 0).unwrap_or(config.n_fft),
+                    m.hop_length.filter(|&v| v > 0).unwrap_or(config.hop_size),
+                )
+            })
+            .unwrap_or((config.n_fft, config.hop_size));
+
+        let hnsep_stft = HnsepStft::new(hnsep_n_fft, hnsep_hop)
             .map_err(|e| format!("Failed to initialize HnsepStft: {e}"))?;
+
+        let cache_manager = Arc::new(CacheManager::new());
+        let note_prep_cache = Arc::new(Mutex::new(NotePrepCache::default()));
+        let backfill_shared = Arc::new(BackfillShared::default());
+        let (tx, rx) = mpsc::channel::<BackfillTask>();
+        let worker_cm = Arc::clone(&cache_manager);
+        let worker_npc = Arc::clone(&note_prep_cache);
+        let worker_shared = Arc::clone(&backfill_shared);
+        let worker_sr = config.sample_rate;
+        let worker = std::thread::Builder::new()
+            .name("melos-backfill".into())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    execute_fenced_backfill(
+                        task,
+                        worker_sr,
+                        &worker_cm,
+                        &worker_npc,
+                        &worker_shared,
+                    );
+                    let mut p = worker_shared
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *p = p.saturating_sub(1);
+                    if *p == 0 {
+                        worker_shared.cv.notify_all();
+                    }
+                }
+            })
+            .ok();
 
         Ok(Self {
             config,
-            cache_manager: CacheManager::new(),
+            cache_manager,
             hnsep_cache: HnsepCache::default(),
             mel_analyzer,
             hnsep_stft,
             onnx,
-            note_prep_cache: Mutex::new(NotePrepCache::default()),
+            note_prep_cache,
             phrase_sessions: Mutex::new(PhraseSessionStore::default()),
+            backfill_shared,
+            backfill_tx: worker.is_some().then_some(tx),
+            backfill_worker: Mutex::new(worker),
         })
+    }
+
+    #[inline]
+    fn sidecar_fingerprint(&self) -> SidecarConfigFingerprint {
+        SidecarConfigFingerprint {
+            sample_rate: self.config.sample_rate,
+            hop_size: self.config.hop_size as u32,
+            origin_hop_size: self.config.origin_hop_size as u32,
+            n_mels: self.config.n_mels as u32,
+            n_fft: self.config.n_fft as u32,
+        }
+    }
+
+    #[inline]
+    fn phrase_lufs_config(&self) -> PhraseLufsConfig {
+        PhraseLufsConfig {
+            wave_norm: self.config.wave_norm,
+            trim_silence: self.config.trim_silence,
+            silence_threshold: self.config.silence_threshold as f64,
+        }
     }
 
     fn needs_hnsep(flags: &UtauFlags) -> bool {
@@ -222,7 +393,16 @@ impl RealResampleEngine {
                 }
             };
 
-            let harmonic_slice: &[f32] = &harmonic;
+            let harmonic_raw: &[f32] = &harmonic;
+            let harmonic_aligned: Cow<'_, [f32]> = if harmonic_raw.len() == raw_wave.len() {
+                Cow::Borrowed(harmonic_raw)
+            } else {
+                let mut padded = vec![0.0_f32; raw_wave.len()];
+                let copy_n = harmonic_raw.len().min(raw_wave.len());
+                padded[..copy_n].copy_from_slice(&harmonic_raw[..copy_n]);
+                Cow::Owned(padded)
+            };
+            let harmonic_slice: &[f32] = &harmonic_aligned;
             let aperiodic: Vec<f32> = raw_wave
                 .iter()
                 .zip(harmonic_slice.iter())
@@ -308,7 +488,6 @@ impl RealResampleEngine {
         &self,
         job: &ResampleJob,
         features: &CachedFeatures,
-        compute_p_gain_from_source: bool,
     ) -> Result<PreparedNote, ResampleError> {
         let pitchbend_i32 = pitch_string_to_cents(&job.pitch_string)
             .map_err(|e| ResampleError::BadInput(e.to_string()))?;
@@ -357,51 +536,7 @@ impl RealResampleEngine {
             None
         };
 
-        let p_gain = if compute_p_gain_from_source && self.config.wave_norm {
-            if let Some(p_strength) = job.flags.p_strength() {
-                if p_strength > 0 {
-                    let wave_buf = self.read_wave_cached(&job.in_file)?;
-                    let sr = self.config.sample_rate as f64;
-                    let total_sec = wave_buf.samples.len() as f64 / sr;
-                    let offset_sec = job.offset_ms / 1000.0;
-                    let cutoff_sec = job.cutoff_ms / 1000.0;
-                    let end_sec = if job.cutoff_ms < 0.0 {
-                        offset_sec - cutoff_sec
-                    } else {
-                        total_sec - cutoff_sec
-                    };
-                    let start_idx = ((offset_sec * sr).round() as isize)
-                        .clamp(0, wave_buf.samples.len() as isize)
-                        as usize;
-                    let end_idx = ((end_sec * sr).round() as isize)
-                        .clamp(start_idx as isize, wave_buf.samples.len() as isize)
-                        as usize;
-                    if end_idx > start_idx {
-                        let opts = LoudnessNormOptions {
-                            target_loudness: -16.0,
-                            strength: p_strength as f64,
-                            trim_silence: self.config.trim_silence,
-                            silence_threshold: self.config.silence_threshold as f64,
-                            ..LoudnessNormOptions::default()
-                        };
-                        compute_lufs_target_gain(
-                            &wave_buf.samples[start_idx..end_idx],
-                            self.config.sample_rate,
-                            opts,
-                        )
-                        .map_err(|e| ResampleError::Internal(e.to_string()))?
-                    } else {
-                        1.0
-                    }
-                } else {
-                    1.0
-                }
-            } else {
-                1.0
-            }
-        } else {
-            1.0
-        };
+        let p_strength = job.flags.p_strength().map(|p| p.clamp(0, 100) as u8);
 
         let a_mod_pitch = Arc::new(resampled.pitch_render);
         let (mel_render, f0_render, pitch_render) = match fry_ctx {
@@ -435,11 +570,13 @@ impl RealResampleEngine {
             cut_l: resampled.cut_l,
             cut_r: resampled.cut_r,
             scale: features.scale,
-            p_gain,
+            p_gain: 1.0,
+            p_strength,
             volume: job.volume,
             a_mod: job.flags.a_mod(),
             hg: job.flags.hg(),
             fry_ctx,
+            fingerprint: self.sidecar_fingerprint(),
         })
     }
 
@@ -448,7 +585,7 @@ impl RealResampleEngine {
         job: &ResampleJob,
         features: &CachedFeatures,
     ) -> Result<(usize, f64, f64), ResampleError> {
-        let mut prepared = self.build_prepared_note(job, features, false)?;
+        let mut prepared = self.build_prepared_note(job, features)?;
 
         let t_synth0 = Instant::now();
         let wav_con = self
@@ -488,13 +625,17 @@ impl RealResampleEngine {
             if let Some(p_strength) = job.flags.p_strength() {
                 if p_strength > 0 {
                     let rms_before = rms_energy(&render);
-                    render = loudness_norm(
+                    render = loudness_norm_fast(
                         &render,
                         self.config.sample_rate,
-                        -16.0,
-                        p_strength as f64,
-                        self.config.trim_silence,
-                        self.config.silence_threshold as f64,
+                        LoudnessNormOptions {
+                            target_loudness: -16.0,
+                            strength: p_strength as f64,
+                            trim_silence: self.config.trim_silence,
+                            silence_threshold: self.config.silence_threshold as f64,
+                            exclude_tail_pad_in_measure: true,
+                            ..LoudnessNormOptions::default()
+                        },
                     )
                     .map_err(|e| ResampleError::Internal(e.to_string()))?;
                     let rms_after = rms_energy(&render);
@@ -512,18 +653,21 @@ impl RealResampleEngine {
         apply_volume_and_peak_limit(&mut render, job.volume, self.config.peak_limit as f64);
 
         let output_samples = render.len();
-        let out_buf = AudioBuffer::new(render, self.config.sample_rate, 1);
-        write_wav(Path::new(&job.out_file), &out_buf)
-            .map_err(|e| ResampleError::Internal(e.to_string()))?;
-
-        // Keep prepared note in L1 RAM (never write .melos sidecar on single-note POST /) so
-        // POSIX UnixWavtool can still splice in Mel domain without polluting E2E output folders.
+        let out_path = Path::new(&job.out_file);
         {
+            let out_lock = self.cache_manager.get_lock(out_path);
+            let _out_guard = out_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.backfill_shared.bump_generation(out_path);
+            let out_buf = AudioBuffer::new(render, self.config.sample_rate, 1);
+            write_wav(out_path, &out_buf).map_err(|e| ResampleError::Internal(e.to_string()))?;
+
+            // Keep prepared note in L1 RAM (never write .melos sidecar on single-note POST /) so
+            // POSIX UnixWavtool can still splice in Mel domain without polluting E2E output folders.
             let mut cache = self
                 .note_prep_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.insert(Path::new(&job.out_file), Arc::new(prepared), false);
+            cache.insert(out_path, Arc::new(prepared), false);
         }
 
         let postprocess_ms = t_post0.elapsed().as_secs_f64() * 1000.0;
@@ -540,69 +684,101 @@ impl RealResampleEngine {
         }
 
         let input_path = Path::new(trimmed_in);
-
-        // 1. Check L1 RAM NotePrepCache
-        {
-            let mut cache = self
-                .note_prep_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some((prepared, is_stub)) = cache.get(input_path) {
-                return Ok(PhraseStepKind::MelNote {
-                    prepared,
-                    note_out_file: is_stub.then(|| input_path.to_path_buf()),
-                    needs_backfill: is_stub,
-                });
-            }
-        }
-
-        // 2. Check sibling `<out_file>.melos` binary sidecar on disk (rejecting stale sidecars)
         let sidecar = note_sidecar_path(input_path);
-        if is_sidecar_fresh_for_wav(input_path, &sidecar) {
-            match load_note_sidecar(&sidecar) {
-                Ok(Some(note)) => {
-                    let prepared = Arc::new(note);
-                    let is_stub = fs::metadata(input_path)
-                        .map(|m| m.len() <= 256)
-                        .unwrap_or(true);
-                    let mut cache = self
-                        .note_prep_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    cache.insert(input_path, Arc::clone(&prepared), is_stub);
-                    return Ok(PhraseStepKind::MelNote {
-                        prepared,
-                        note_out_file: is_stub.then(|| input_path.to_path_buf()),
-                        needs_backfill: is_stub,
-                    });
+        let expected_fp = self.sidecar_fingerprint();
+
+        if req.force_direct_audio {
+            let in_lock = self.cache_manager.get_lock(input_path);
+            let _in_guard = in_lock.lock().unwrap_or_else(|e| e.into_inner());
+            {
+                let mut cache = self
+                    .note_prep_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.remove(input_path);
+            }
+            if sidecar.exists() {
+                let _ = fs::remove_file(&sidecar);
+            }
+            let resolved = resolve_audio_path(input_path).map_err(|e| match e {
+                AudioError::FileNotFound(_) => {
+                    ResampleError::InputNotFound(input_path.display().to_string())
                 }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!("Ignoring corrupt sidecar '{}': {err}", sidecar.display());
+                other => ResampleError::Internal(other.to_string()),
+            })?;
+            return Ok(PhraseStepKind::DirectAudio { wav_path: resolved });
+        }
+
+        let is_missing_or_stub = {
+            let in_lock = self.cache_manager.get_lock(input_path);
+            let _in_guard = in_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+            // 1. Check L1 RAM NotePrepCache
+            {
+                let mut cache = self
+                    .note_prep_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((prepared, is_stub)) = cache.get(input_path) {
+                    if prepared.fingerprint == expected_fp {
+                        return Ok(PhraseStepKind::MelNote {
+                            prepared,
+                            note_out_file: is_stub.then(|| input_path.to_path_buf()),
+                            needs_backfill: is_stub,
+                        });
+                    }
+                    cache.remove(input_path);
                 }
             }
-        } else if sidecar.exists() {
-            tracing::info!(
-                "Removing stale .melos sidecar '{}' because '{}' is newer.",
-                sidecar.display(),
-                input_path.display()
-            );
-            let _ = fs::remove_file(&sidecar);
-        }
+
+            let is_stub = is_melos_stub_wav(input_path);
+
+            // 2. Check sibling `<out_file>.melos` binary sidecar on disk (rejecting stale/mismatched sidecars)
+            if is_sidecar_fresh_for_wav(input_path, &sidecar) || is_stub {
+                match load_note_sidecar_with_fingerprint(&sidecar, Some(expected_fp)) {
+                    Ok(Some(note)) => {
+                        let prepared = Arc::new(note);
+                        let needs_backfill = !input_path.is_file() || is_stub;
+                        let mut cache = self
+                            .note_prep_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        cache.insert(input_path, Arc::clone(&prepared), needs_backfill);
+                        return Ok(PhraseStepKind::MelNote {
+                            prepared,
+                            note_out_file: needs_backfill.then(|| input_path.to_path_buf()),
+                            needs_backfill,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            "Ignoring incompatible/corrupt sidecar '{}': {err}",
+                            sidecar.display()
+                        );
+                    }
+                }
+            } else if sidecar.exists() && !is_stub {
+                tracing::info!(
+                    "Removing stale .melos sidecar '{}' because '{}' was overwritten externally.",
+                    sidecar.display(),
+                    input_path.display()
+                );
+                let _ = fs::remove_file(&sidecar);
+            }
+
+            !input_path.is_file() || is_stub
+        };
 
         // 3. Fallback: recover Mel+F0 directly from temp.bat resampler args only if WAV is missing or stub
-        let is_missing_or_stub = !input_path.is_file()
-            || fs::metadata(input_path)
-                .map(|m| m.len() <= 256)
-                .unwrap_or(false);
         if is_missing_or_stub {
             if let Some(ref fallback_args) = req.fallback_resampler_args {
                 let job = ResampleJob::from_raw_args(fallback_args)?;
                 let (features, _, _, _) = self.get_features(&job)?;
-                let prepared = Arc::new(self.build_prepared_note(&job, &features, true)?);
-                let is_stub = fs::metadata(input_path)
-                    .map(|m| m.len() <= 256)
-                    .unwrap_or(false);
+                let prepared = Arc::new(self.build_prepared_note(&job, &features)?);
+                let in_lock = self.cache_manager.get_lock(input_path);
+                let _in_guard = in_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let is_stub = !input_path.is_file() || is_melos_stub_wav(input_path);
                 let _ = save_note_sidecar(&sidecar, &prepared);
                 let mut cache = self
                     .note_prep_cache
@@ -641,13 +817,14 @@ impl RealResampleEngine {
             self.config.hop_size,
             self.config.sample_rate,
             self.config.peak_limit as f64,
+            self.phrase_lufs_config(),
             |mel, f0| {
                 let t0 = Instant::now();
                 let wav = self
                     .onnx
                     .run_vocoder(mel.view(), f0)
                     .map_err(|e| e.to_string())?;
-                synthesis_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                synthesis_ms += t0.elapsed().as_secs_f64() * 1000.0;
                 Ok(wav)
             },
         )
@@ -656,18 +833,27 @@ impl RealResampleEngine {
         let total_elapsed_ms = t_post_total0.elapsed().as_secs_f64() * 1000.0;
         let postprocess_ms = (total_elapsed_ms - synthesis_ms).max(0.0);
 
-        let out_lock = self.cache_manager.get_lock(output_path);
-        let _out_guard = out_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let PhraseRenderResult {
+            waveform,
+            backfills,
+        } = rendered;
+        let output_samples = waveform.len();
 
-        cleanup_legacy_whd_dat(output_path);
-        if !is_null_output(&output_path.to_string_lossy()) {
-            let out_buf = AudioBuffer::new(rendered.waveform.clone(), self.config.sample_rate, 1);
-            write_wav(output_path, &out_buf).map_err(|e| ResampleError::Internal(e.to_string()))?;
+        {
+            let out_lock = self.cache_manager.get_lock(output_path);
+            let _out_guard = out_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+            cleanup_legacy_whd_dat(output_path);
+            if !is_null_output(&output_path.to_string_lossy()) {
+                let out_buf = AudioBuffer::new(waveform, self.config.sample_rate, 1);
+                write_wav(output_path, &out_buf)
+                    .map_err(|e| ResampleError::Internal(e.to_string()))?;
+            }
         }
 
-        if !rendered.backfills.is_empty() {
-            let mut seen = std::collections::HashSet::with_capacity(rendered.backfills.len());
-            for (note_path, samples) in rendered.backfills {
+        if !backfills.is_empty() {
+            let mut seen = std::collections::HashSet::with_capacity(backfills.len());
+            for (note_path, samples) in backfills {
                 if !seen.insert(normalize_path_key(&note_path)) {
                     continue;
                 }
@@ -678,32 +864,54 @@ impl RealResampleEngine {
                 if !is_wav {
                     continue;
                 }
-                let note_buf = AudioBuffer::new(samples, self.config.sample_rate, 1);
-                write_wav(&note_path, &note_buf).map_err(|e| {
-                    ResampleError::Internal(format!(
-                        "Failed to backfill stub WAV '{}': {e}",
-                        note_path.display()
-                    ))
-                })?;
-                let sidecar = note_sidecar_path(&note_path);
-                if sidecar.is_file() {
-                    let touch_time = fs::metadata(&note_path)
-                        .and_then(|m| m.modified())
-                        .map(|mt| mt.max(SystemTime::now()))
-                        .unwrap_or_else(|_| SystemTime::now());
-                    if let Ok(f) = fs::File::options().write(true).open(&sidecar) {
-                        let _ = f.set_modified(touch_time);
+                let expected_gen = self.backfill_shared.current_generation(&note_path);
+                let task = BackfillTask {
+                    note_path,
+                    samples,
+                    expected_gen,
+                };
+                if let Some(ref tx) = self.backfill_tx {
+                    {
+                        let mut p = self
+                            .backfill_shared
+                            .pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *p += 1;
                     }
+                    if let Err(send_err) = tx.send(task) {
+                        {
+                            let mut p = self
+                                .backfill_shared
+                                .pending
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            *p = p.saturating_sub(1);
+                            if *p == 0 {
+                                self.backfill_shared.cv.notify_all();
+                            }
+                        }
+                        execute_fenced_backfill(
+                            send_err.0,
+                            self.config.sample_rate,
+                            &self.cache_manager,
+                            &self.note_prep_cache,
+                            &self.backfill_shared,
+                        );
+                    }
+                } else {
+                    execute_fenced_backfill(
+                        task,
+                        self.config.sample_rate,
+                        &self.cache_manager,
+                        &self.note_prep_cache,
+                        &self.backfill_shared,
+                    );
                 }
-                let mut cache = self
-                    .note_prep_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                cache.mark_backfilled(&note_path);
             }
         }
 
-        Ok((rendered.waveform.len(), synthesis_ms, postprocess_ms))
+        Ok((output_samples, synthesis_ms, postprocess_ms))
     }
 }
 
@@ -753,25 +961,50 @@ impl ResampleEngine for RealResampleEngine {
     ) -> Result<(), ResampleError> {
         let t0 = Instant::now();
         let job = ResampleJob::from_raw_args(raw_args)?;
-
-        let t_feat0 = Instant::now();
-        let (features, cache_hit, hnsep_cache_hit, input_samples) = self.get_features(&job)?;
-        let feature_ms = t_feat0.elapsed().as_secs_f64() * 1000.0;
-
         if is_null_output(&job.out_file) {
             tracing::info!("Null output file in /phrase/prepare. Skipping...");
             return Ok(());
         }
 
-        let t_prep0 = Instant::now();
-        let prepared = Arc::new(self.build_prepared_note(&job, &features, true)?);
         let out_path = Path::new(&job.out_file);
         let sidecar = note_sidecar_path(out_path);
-        write_stub_wav(out_path, self.config.sample_rate).map_err(ResampleError::Internal)?;
-        save_note_sidecar(&sidecar, &prepared)
-            .map_err(|e| ResampleError::Internal(e.to_string()))?;
+        let args_hash = compute_resampler_args_hash(raw_args);
+        let expected_fp = self.sidecar_fingerprint();
 
+        // Fast-path L1 hit from Step-0 `POST /phrase/prefetch` (verified by exact 13-arg FNV-1a hash)
+        let prefetched_hit = {
+            let mut cache = self
+                .note_prep_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache
+                .take_prefetched(out_path, args_hash)
+                .filter(|p| p.fingerprint == expected_fp)
+        };
+
+        let (prepared, feature_ms, cache_hit, hnsep_cache_hit, input_samples) =
+            if let Some(hit) = prefetched_hit {
+                (hit, 0.0, true, false, 0)
+            } else {
+                let t_feat0 = Instant::now();
+                let (features, c_hit, h_hit, in_samp) = self.get_features(&job)?;
+                let f_ms = t_feat0.elapsed().as_secs_f64() * 1000.0;
+                let prep = Arc::new(self.build_prepared_note(&job, &features)?);
+                (prep, f_ms, c_hit, h_hit, in_samp)
+            };
+
+        let t_prep0 = Instant::now();
         {
+            let out_lock = self.cache_manager.get_lock(out_path);
+            let _out_guard = out_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.backfill_shared.bump_generation(out_path);
+            // Write `.melos` sidecar FIRST so an interrupted prepare never leaves a silent stub WAV without a sidecar.
+            save_note_sidecar(&sidecar, &prepared)
+                .map_err(|e| ResampleError::Internal(e.to_string()))?;
+            if let Err(err) = write_stub_wav(out_path, self.config.sample_rate) {
+                let _ = fs::remove_file(&sidecar);
+                return Err(ResampleError::Internal(err));
+            }
             let mut cache = self
                 .note_prep_cache
                 .lock()
@@ -866,7 +1099,10 @@ impl ResampleEngine for RealResampleEngine {
                 && req.batch_id.is_some()
                 && session.batch_id == req.batch_id;
             let output_missing_restart = if req.batch_id.is_none() {
-                !session.steps.is_empty() && !output_path.exists()
+                !session.steps.is_empty()
+                    && (!output_path.exists()
+                        || (session.last_written_output_sig.is_some()
+                            && stat_sig(&output_path) != session.last_written_output_sig))
             } else {
                 session.committed && !output_path.exists()
             };
@@ -876,6 +1112,32 @@ impl ResampleEngine for RealResampleEngine {
                 || output_missing_restart
             {
                 session.reset(req.batch_id);
+            }
+            if session.steps.is_empty() && req.batch_id.is_none() {
+                if let Some(prefix) = take_active_standalone_cursor(&output_path) {
+                    if let Ok(mut existing_buf) =
+                        read_wav_with_target_rate(&output_path, Some(self.config.sample_rate))
+                    {
+                        // Restore unquantized 32-bit float overlap tail from `MWCURS03` when rates match.
+                        if prefix.sample_rate == self.config.sample_rate
+                            && existing_buf.samples.len() == prefix.total_samples
+                            && !prefix.tail_f32.is_empty()
+                            && prefix.tail_f32.len() <= existing_buf.samples.len()
+                        {
+                            let tail_start = existing_buf.samples.len() - prefix.tail_f32.len();
+                            existing_buf.samples[tail_start..].copy_from_slice(&prefix.tail_f32);
+                        }
+                        session.attempted_steps += prefix.steps_done as usize;
+                        session.steps.push(PhraseStepRecord {
+                            kind: PhraseStepKind::PreRenderedAudio {
+                                samples: Arc::new(existing_buf.samples),
+                            },
+                            stp_ms: 0.0,
+                            dur_ms: prefix.cursor_ms,
+                            envelope: WavtoolEnvelope::default(),
+                        });
+                    }
+                }
             }
             if session.steps.len() >= MAX_PHRASE_STEPS {
                 return Err(ResampleError::BadInput(format!(
@@ -890,16 +1152,17 @@ impl ResampleEngine for RealResampleEngine {
             session.attempted_steps += 1;
             session.steps.push(step);
 
-            let should_synth = req.commit
-                || req
-                    .expected_steps
-                    .is_none_or(|exp| session.steps.len() >= exp || session.attempted_steps >= exp);
-            if should_synth {
+            let final_commit = req.commit
+                || req.expected_steps.is_some_and(|exp| {
+                    session.steps.len() >= exp || session.attempted_steps >= exp
+                });
+            let should_synth = final_commit || req.expected_steps.is_none();
+            if final_commit {
                 session.committed = true;
             }
             let cloned = if should_synth {
                 let out = session.steps.clone();
-                if req.commit || req.expected_steps.is_some() {
+                if final_commit {
                     session.steps.clear();
                 }
                 out
@@ -912,6 +1175,10 @@ impl ResampleEngine for RealResampleEngine {
         if should_synthesize {
             let (output_samples, synthesis_ms, postprocess_ms) =
                 self.execute_phrase_synthesis(&output_path, &snapshot_steps)?;
+            if req.batch_id.is_none() {
+                let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
+                session.last_written_output_sig = stat_sig(&output_path);
+            }
             let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let out_name = output_path
                 .file_stem()
@@ -984,7 +1251,7 @@ impl ResampleEngine for RealResampleEngine {
                 if hit {
                     cache_hits += 1;
                 }
-                let prepared = Arc::new(self.build_prepared_note(&job, &features, true)?);
+                let prepared = Arc::new(self.build_prepared_note(&job, &features)?);
                 PhraseStepKind::MelNote {
                     prepared,
                     note_out_file: None,
@@ -1027,5 +1294,64 @@ impl ResampleEngine for RealResampleEngine {
             output_samples,
         ));
         Ok(())
+    }
+
+    fn prefetch_phrase_note(&self, raw_args: &[String]) -> Result<(), ResampleError> {
+        let job = ResampleJob::from_raw_args(raw_args)?;
+        if is_null_output(&job.out_file) {
+            return Ok(());
+        }
+        let out_path = Path::new(&job.out_file);
+        if out_path.is_file() && !is_melos_stub_wav(out_path) {
+            return Ok(());
+        }
+        let args_hash = compute_resampler_args_hash(raw_args);
+        {
+            let mut cache = self
+                .note_prep_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.get(out_path).is_some() || cache.has_prefetched(out_path, args_hash) {
+                return Ok(());
+            }
+        }
+
+        let (features, _, _, _) = self.get_features(&job)?;
+        let prepared = Arc::new(self.build_prepared_note(&job, &features)?);
+        let mut cache = self
+            .note_prep_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.get(out_path).is_none() {
+            cache.insert_prefetched(out_path, args_hash, prepared);
+        }
+        Ok(())
+    }
+
+    fn pending_background_tasks(&self) -> usize {
+        *self
+            .backfill_shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn flush_background_tasks(&self) {
+        let mut pending = self
+            .backfill_shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while *pending > 0 {
+            let (guard, timeout) = self
+                .backfill_shared
+                .cv
+                .wait_timeout(pending, Duration::from_secs(10))
+                .unwrap_or_else(|e| e.into_inner());
+            pending = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
     }
 }

@@ -757,8 +757,9 @@ fn append_execution_provider(
             {
                 use crate::ffi::AppendProviderDeviceIdFn;
 
+                let effective_dev_id = config.resolve_effective_dml_device_id();
                 let dev_id_c =
-                    CString::new(config.device_id.to_string()).expect("i32 formats without NUL");
+                    CString::new(effective_dev_id.to_string()).expect("i32 formats without NUL");
                 let mut keys = vec![c"device_id".as_ptr()];
                 let mut vals = vec![dev_id_c.as_ptr()];
                 if config.disable_dml_metacommands {
@@ -788,7 +789,7 @@ fn append_execution_provider(
                     .lib()
                     .symbol("OrtSessionOptionsAppendExecutionProvider_DML")?;
                 let append_dml: AppendProviderDeviceIdFn = unsafe { std::mem::transmute(sym) };
-                let st = unsafe { append_dml(so, config.device_id) };
+                let st = unsafe { append_dml(so, effective_dev_id) };
                 runtime.check_status(st)
             }
             #[cfg(not(feature = "directml"))]

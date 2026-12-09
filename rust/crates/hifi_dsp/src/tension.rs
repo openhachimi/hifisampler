@@ -760,7 +760,11 @@ fn apply_tension_on_frames(
         }
     }
 
-    // 6. Minimum-phase complex transfer function via causal real cepstrum folding
+    // 6. Clamp log_gain symmetrically to [-8.0, 8.0] (matching loudness compensation) before
+    // minimum-phase complex transfer function via causal real cepstrum folding
+    for g in &mut log_gain {
+        *g = g.clamp(-8.0, 8.0);
+    }
     let cepstrum = irfft_real_1d(&log_gain, n_fft)?;
     let half_n = n_fft / 2;
     let mut cep_min = vec![0.0_f32; n_fft];

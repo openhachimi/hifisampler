@@ -1,4 +1,4 @@
-//! `hifi_server`: Axum/Tokio inference HTTP server and synthesis orchestrator (`hifiserver`).
+//! `hifi_server`: Axum/Tokio inference HTTP server and synthesis orchestrator (`melos-server`).
 
 pub mod args;
 pub mod beacon;
@@ -30,12 +30,12 @@ pub type EngineFactory = Box<
         + Send,
 >;
 
-/// Run the `hifiserver` process with a caller-supplied backend factory.
+/// Run the `melos-server` process with a caller-supplied backend factory.
 pub fn run_server_with_factory(factory: EngineFactory) -> i32 {
-    let cli = match parse_server_cli_args() {
+    let mut cli = match parse_server_cli_args() {
         Ok(c) => c,
         Err(msg) => {
-            if msg.starts_with("Melos UTAU inference server") || msg.starts_with("hifiserver ") {
+            if msg.starts_with("Melos UTAU inference server") || msg.starts_with("melos-server ") {
                 println!("{msg}");
                 return 0;
             }
@@ -45,6 +45,14 @@ pub fn run_server_with_factory(factory: EngineFactory) -> i32 {
     };
 
     let server_root = resolve_server_root(cli.config.as_deref());
+
+    if let Ok(pre_cfg) = load_server_config(&server_root, cli.config.as_deref()) {
+        if !cli.port_explicit {
+            if let Some(cfg_port) = pre_cfg.port {
+                cli.port = cfg_port;
+            }
+        }
+    }
 
     if cli.register_only {
         match beacon::write_locator_beacon(&server_root, cli.port, cli.managed) {
@@ -86,14 +94,14 @@ pub fn run_server_with_factory(factory: EngineFactory) -> i32 {
         }
     };
 
-    // Best-effort cleanup of stale orphan `.*.tmp` files leftover from hard crashes.
+    // Best-effort cleanup of stale Melos-owned `.*.tmp` files leftover from hard crashes.
     let stale_min_age = Duration::from_secs(300);
-    let _ = hifi_core::cache::cleanup_stale_tmp_files(&std::env::temp_dir(), stale_min_age);
+    let _ = hifi_core::cache::cleanup_stale_melos_tmp_files(&std::env::temp_dir(), stale_min_age);
     if let Some(beacon_dir) = beacon::default_beacon_path()
         .as_deref()
         .and_then(std::path::Path::parent)
     {
-        let _ = hifi_core::cache::cleanup_stale_tmp_files(beacon_dir, stale_min_age);
+        let _ = hifi_core::cache::cleanup_stale_melos_tmp_files(beacon_dir, stale_min_age);
     }
 
     let idle_timeout = apply_managed_runtime_config(&mut cfg, cli.managed, cli.idle_timeout);
@@ -102,7 +110,7 @@ pub fn run_server_with_factory(factory: EngineFactory) -> i32 {
     }
 
     tracing::info!(
-        "hifiserver starting (root={}, managed={}, host={}, port={}, idle_timeout={}s)",
+        "melos-server starting (root={}, managed={}, host={}, port={}, idle_timeout={}s)",
         server_root.display(),
         cli.managed,
         cli.host,
@@ -188,6 +196,9 @@ pub fn run_server_with_factory(factory: EngineFactory) -> i32 {
         if let Some(h) = parent_handle {
             let _ = h.await;
         }
+        if let Some(engine) = state.engine.get().cloned() {
+            let _ = tokio::task::spawn_blocking(move || engine.flush_background_tasks()).await;
+        }
 
         if init_failed.load(std::sync::atomic::Ordering::Acquire) {
             return 1;
@@ -242,21 +253,28 @@ fn init_server_tracing(managed: bool, server_root: &std::path::Path) {
 
     #[cfg(windows)]
     if managed {
-        let log_dir = server_root.join("logs");
-        if std::fs::create_dir_all(&log_dir).is_ok() {
-            let log_path = log_dir.join("hifiserver.log");
-            if let Ok(file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-            {
-                let writer = ManagedLogWriter(std::sync::Arc::new(std::sync::Mutex::new(file)));
-                let _ = tracing_subscriber::fmt()
-                    .with_env_filter(make_filter())
-                    .with_ansi(false)
-                    .with_writer(writer)
-                    .try_init();
-                return;
+        let primary_log_dir = server_root.join("logs");
+        let fallback_log_dir = hifi_core::cache::melos_user_cache_dir()
+            .and_then(|d| d.parent().map(|p| p.join("logs")));
+        for cand_dir in [Some(primary_log_dir), fallback_log_dir]
+            .into_iter()
+            .flatten()
+        {
+            if std::fs::create_dir_all(&cand_dir).is_ok() {
+                let log_path = cand_dir.join("melos-server.log");
+                if let Ok(file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log_path)
+                {
+                    let writer = ManagedLogWriter(std::sync::Arc::new(std::sync::Mutex::new(file)));
+                    let _ = tracing_subscriber::fmt()
+                        .with_env_filter(make_filter())
+                        .with_ansi(false)
+                        .with_writer(writer)
+                        .try_init();
+                    return;
+                }
             }
         }
     }

@@ -1,7 +1,7 @@
-//! HIFIBIN1 binary feature cache and legacy `.npz` fallback reader/writer.
+//! MELOSBN1 binary feature cache reader/writer with user-local read-only fallback.
 //!
 //! Header layout: exactly 28 bytes packed little-endian `<8sIIId`
-//! - `magic`: `*b"HIFIBIN1"` (8 bytes)
+//! - `magic`: `*b"MELOSBN1"` (8 bytes)
 //! - `version`: `u32` = 1 (4 bytes, little-endian)
 //! - `rows`: `u32` (4 bytes, little-endian)
 //! - `cols`: `u32` (4 bytes, little-endian)
@@ -11,7 +11,7 @@ use crate::audio::AudioBuffer;
 use ndarray::{Array2, ArrayView2};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -53,22 +53,8 @@ pub fn stat_sig(path: &Path) -> Option<StatSig> {
     stat_sig_from_meta(&meta)
 }
 
-/// Computes the legacy `.npz` fallback path corresponding to a `.bin` cache path.
-fn sibling_npz_path(cache_path: &Path) -> PathBuf {
-    if let Some(stem) = cache_path.file_name().and_then(|s| s.to_str()) {
-        if let Some(stripped) = stem.strip_suffix(".bin") {
-            let new_name = format!("{stripped}.npz");
-            return match cache_path.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p.join(new_name),
-                _ => PathBuf::from(new_name),
-            };
-        }
-    }
-    cache_path.with_extension("npz")
-}
-
-/// Resolves `(read_path, write_path)` for feature cache files, falling back to an existing
-/// `.npz` file for reads while always targeting `.bin` for writes when given a `.bin` or bare path.
+/// Resolves `(read_path, write_path)` for Melos `.melos.bin` feature cache files.
+/// Never falls back to `.hifi.bin` or `.npz` so Melos and Hifisampler caches remain strictly isolated.
 pub fn resolve_feature_cache_paths(base_path: &Path) -> (PathBuf, PathBuf) {
     let ext_lower = base_path
         .extension()
@@ -78,51 +64,93 @@ pub fn resolve_feature_cache_paths(base_path: &Path) -> (PathBuf, PathBuf) {
     match ext_lower.as_deref() {
         Some("bin") => {
             let bin_path = base_path.to_path_buf();
-            let npz_path = base_path.with_extension("npz");
-            let read_path = if bin_path.exists() {
-                bin_path.clone()
-            } else if npz_path.exists() {
-                npz_path
-            } else {
-                bin_path.clone()
-            };
-            (read_path, bin_path)
-        }
-        Some("npz") => {
-            let npz_path = base_path.to_path_buf();
-            let bin_path = base_path.with_extension("bin");
-            let read_path = if npz_path.exists() {
-                npz_path.clone()
-            } else if bin_path.exists() {
-                bin_path
-            } else {
-                npz_path.clone()
-            };
-            (read_path, npz_path)
+            (bin_path.clone(), bin_path)
         }
         _ => {
             let name = base_path.to_string_lossy();
-            let (bin_path, npz_path) = if name.to_ascii_lowercase().ends_with(".hifi") {
-                (
-                    PathBuf::from(format!("{name}.bin")),
-                    PathBuf::from(format!("{name}.npz")),
-                )
+            let bin_path = if name.to_ascii_lowercase().ends_with(".melos") {
+                PathBuf::from(format!("{name}.bin"))
             } else {
-                (
-                    PathBuf::from(format!("{name}.hifi.bin")),
-                    PathBuf::from(format!("{name}.hifi.npz")),
-                )
+                PathBuf::from(format!("{name}.melos.bin"))
             };
-            let read_path = if bin_path.exists() {
-                bin_path.clone()
-            } else if npz_path.exists() {
-                npz_path
-            } else {
-                bin_path.clone()
-            };
-            (read_path, bin_path)
+            (bin_path.clone(), bin_path)
         }
     }
+}
+
+/// Resolves the Melos-exclusive user-local cache directory (`%LOCALAPPDATA%\melos\cache` on Windows,
+/// `~/Library/Caches/melos` on macOS, `$XDG_CACHE_HOME/melos` or `~/.cache/melos` on Linux)
+/// used when a voicebank folder is read-only.
+pub fn melos_user_cache_dir() -> Option<PathBuf> {
+    if let Ok(override_dir) = std::env::var("MELOS_CACHE_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("melos").join("cache"));
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                return Some(
+                    PathBuf::from(trimmed)
+                        .join("AppData")
+                        .join("Local")
+                        .join("melos")
+                        .join("cache"),
+                );
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .map(|h| {
+                PathBuf::from(h.trim())
+                    .join("Library")
+                    .join("Caches")
+                    .join("melos")
+            })
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("melos"));
+            }
+        }
+        std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .map(|h| PathBuf::from(h.trim()).join(".cache").join("melos"))
+    }
+}
+
+/// Computes a deterministic fallback cache file path under [`melos_user_cache_dir`] for `primary_cache_path`.
+pub fn melos_fallback_cache_path(primary_cache_path: &Path) -> Option<PathBuf> {
+    let base_dir = melos_user_cache_dir()?;
+    let norm_key = CacheManager::resolve_key(primary_cache_path);
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in norm_key.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let fname = primary_cache_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cache.melos.bin");
+    Some(base_dir.join(format!("{hash:016x}_{fname}")))
 }
 
 /// Atomically renames `tmp` to `dest` with up to 3 exponential retries (`20ms`, `80ms`, `200ms`)
@@ -194,14 +222,62 @@ pub fn cleanup_stale_tmp_files(dir: &Path, min_age: Duration) -> usize {
     removed
 }
 
+/// Best-effort cleanup of Melos-owned orphan temporary files (`.server_*.tmp`, `*melos*.tmp`)
+/// inside `dir` older than `min_age`. Never touches third-party `.tmp` files in shared directories.
+pub fn cleanup_stale_melos_tmp_files(dir: &Path, min_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let is_melos_tmp = lower.starts_with('.')
+            && lower.ends_with(".tmp")
+            && (lower.contains(".melos") || lower.starts_with(".server_"));
+        if !is_melos_tmp {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if !min_age.is_zero() {
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let Ok(age) = now.duration_since(modified) else {
+                continue;
+            };
+            if age < min_age {
+                continue;
+            }
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Best-effort cleanup of all orphan `.*.tmp` files inside `dir`.
 /// Returns the number of files removed.
 pub fn cleanup_orphan_tmp_files(dir: &Path) -> usize {
     cleanup_stale_tmp_files(dir, Duration::ZERO)
 }
 
-/// 8-byte ASCII magic identifier for HIFIBIN1 feature cache files.
-pub const HIFIBIN_MAGIC: &[u8; 8] = b"HIFIBIN1";
+/// 8-byte ASCII magic identifier for Melos `MELOSBN1` feature cache files.
+pub const MELOSBIN_MAGIC: &[u8; 8] = b"MELOSBN1";
+
+/// Backwards-compatible constant alias inside Rust crates pointing to [`MELOSBIN_MAGIC`].
+pub const HIFIBIN_MAGIC: &[u8; 8] = MELOSBIN_MAGIC;
 
 /// Format version number (currently 1).
 pub const HIFIBIN_VERSION: u32 = 1;
@@ -512,24 +588,7 @@ fn load_cache_with_options_inner(
     let safe_cache = crate::audio::to_os_long_path(cache_path);
     let file = match File::open(&safe_cache) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let candidate_npz = sibling_npz_path(&safe_cache);
-            let safe_npz = crate::audio::to_os_long_path(&candidate_npz);
-            let npz_file = match File::open(&safe_npz) {
-                Ok(f) => f,
-                Err(e2) if e2.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(e2) => return Err(CacheError::Io(e2)),
-            };
-            if let Some(source_path) = source_wav_path {
-                let meta = npz_file.metadata()?;
-                if let Some(cache_sig) = stat_sig_from_meta(&meta) {
-                    if is_stale_from_sig(cache_sig, source_path, known_src_sig)? {
-                        return Ok(None);
-                    }
-                }
-            }
-            return load_npz_from_reader(BufReader::new(npz_file), reject_all_zero);
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(CacheError::Io(e)),
     };
 
@@ -628,9 +687,7 @@ fn load_cache_with_options_inner(
             scale: header.scale,
         }))
     } else {
-        // Not a HIFIBIN1 magic; attempt legacy NPZ decode
-        reader.seek(SeekFrom::Start(0))?;
-        load_npz_from_reader(reader, reject_all_zero)
+        Err(CacheError::InvalidMagic(magic_buf))
     }
 }
 
@@ -651,73 +708,11 @@ pub fn load_cache_with_options(
 ///
 /// Features are validated against `source_wav_path` (if provided): if `cache.mtime < source.mtime`,
 /// the cache is deemed stale and `Ok(None)` is returned.
-/// If `cache_path` is missing, transparently checks for a sibling `.npz` archive.
 pub fn load_cache(
     cache_path: &Path,
     source_wav_path: Option<&Path>,
 ) -> Result<Option<CachedFeatures>, CacheError> {
     load_cache_with_options_inner(cache_path, source_wav_path, None, true)
-}
-
-/// Decodes features from an `.npz` stream.
-fn load_npz_from_reader<R: Read + Seek>(
-    reader: R,
-    reject_all_zero: bool,
-) -> Result<Option<CachedFeatures>, CacheError> {
-    let mut npz =
-        ndarray_npy::NpzReader::new(reader).map_err(|e| CacheError::Npz(e.to_string()))?;
-
-    let mel_origin: Array2<f32> = npz
-        .by_name("mel_origin.npy")
-        .or_else(|_| npz.by_name("mel_origin"))
-        .map_err(|e| CacheError::Npz(e.to_string()))?;
-
-    let scale = if let Ok(s) = npz
-        .by_name::<ndarray::OwnedRepr<f64>, ndarray::Ix0>("scale.npy")
-        .or_else(|_| npz.by_name("scale"))
-    {
-        s.into_scalar()
-    } else if let Ok(s) = npz
-        .by_name::<ndarray::OwnedRepr<f32>, ndarray::Ix0>("scale.npy")
-        .or_else(|_| npz.by_name("scale"))
-    {
-        s.into_scalar() as f64
-    } else if let Ok(s) = npz
-        .by_name::<ndarray::OwnedRepr<f64>, ndarray::Ix1>("scale.npy")
-        .or_else(|_| npz.by_name("scale"))
-    {
-        s.iter().next().copied().unwrap_or(1.0)
-    } else if let Ok(s) = npz
-        .by_name::<ndarray::OwnedRepr<f32>, ndarray::Ix1>("scale.npy")
-        .or_else(|_| npz.by_name("scale"))
-    {
-        s.iter().next().map(|&v| v as f64).unwrap_or(1.0)
-    } else {
-        1.0
-    };
-
-    if !scale.is_finite() {
-        return Err(CacheError::NonFiniteScale(scale));
-    }
-
-    if let Some(slice) = mel_origin.as_slice() {
-        validate_payload(slice, reject_all_zero)?;
-    } else {
-        let mut all_zero = reject_all_zero && !mel_origin.is_empty();
-        for &v in mel_origin.iter() {
-            if !v.is_finite() {
-                return Err(CacheError::NonFinitePayload);
-            }
-            if all_zero && v != 0.0 {
-                all_zero = false;
-            }
-        }
-        if all_zero {
-            return Err(CacheError::ZeroFilledPayload);
-        }
-    }
-
-    Ok(Some(CachedFeatures { mel_origin, scale }))
 }
 
 struct FeatureRamEntry {
@@ -880,9 +875,9 @@ impl CacheManager {
         self.save_wav_cache_arc(path, Arc::new(audio.clone()));
     }
 
-    /// Loads acoustic features from L1 RAM or L2 disk (`HIFIBIN1` or legacy `.npz` fallback)
-    /// as a zero-copy `Arc<CachedFeatures>`, invalidating when `source_path` has a newer `mtime_ns`
-    /// or altered `(mtime_ns, size)`. Corrupted or zero-filled disk files return `None`.
+    /// Loads acoustic features from L1 RAM or L2 disk (`MELOSBN1`, including `%LOCALAPPDATA%\melos\cache`
+    /// fallback for read-only voicebanks) as a zero-copy `Arc<CachedFeatures>`, invalidating when
+    /// `source_path` has a newer `mtime_ns` or altered `(mtime_ns, size)`.
     pub fn load_features_cache_arc(
         &self,
         cache_path: &Path,
@@ -896,8 +891,14 @@ impl CacheManager {
             return None;
         }
 
-        // Single metadata lookup for cache_path; only probe sibling .npz if .bin is missing.
-        let disk_sig = stat_sig(cache_path).or_else(|| stat_sig(&sibling_npz_path(cache_path)));
+        let (effective_disk_path, disk_sig) = if let Some(sig) = stat_sig(cache_path) {
+            (cache_path.to_path_buf(), Some(sig))
+        } else if let Some(fb) = melos_fallback_cache_path(cache_path) {
+            let fb_sig = stat_sig(&fb);
+            (fb, fb_sig)
+        } else {
+            (cache_path.to_path_buf(), None)
+        };
         let src_sig = source_path.and_then(stat_sig);
 
         if let (Some(d), Some(s)) = (disk_sig, src_sig) {
@@ -923,10 +924,10 @@ impl CacheManager {
             }
         }
 
-        // If neither .bin nor .npz exists on disk, avoid a redundant File::open ENOENT syscall.
         disk_sig?;
 
-        match load_cache_with_options_inner(cache_path, source_path, Some(src_sig), true) {
+        match load_cache_with_options_inner(&effective_disk_path, source_path, Some(src_sig), true)
+        {
             Ok(Some(features)) => {
                 let arc = Arc::new(features);
                 let mut guard = self.mem_features.lock().unwrap_or_else(|p| p.into_inner());
@@ -984,7 +985,11 @@ impl CacheManager {
 
         let disk_sig = match save_cache(cache_path, mel, scale) {
             Ok(()) => stat_sig(cache_path),
-            Err(_) => None,
+            Err(_) => melos_fallback_cache_path(cache_path).and_then(|fb| {
+                save_cache(&fb, mel, scale)
+                    .ok()
+                    .and_then(|()| stat_sig(&fb))
+            }),
         };
 
         let mut guard = self.mem_features.lock().unwrap_or_else(|p| p.into_inner());

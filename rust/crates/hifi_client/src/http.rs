@@ -58,11 +58,13 @@ pub fn can_send_as_plain_text(args: &[String]) -> bool {
     true
 }
 
-/// Build HTTP request `(payload, media_type)` respecting `HIFISAMPLER_PROTOCOL`.
+const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Build HTTP request `(payload, media_type)` respecting `MELOS_PROTOCOL`.
 ///
-/// Defaults to `"auto"` when `HIFISAMPLER_PROTOCOL` is unset or empty so safe args use `text/plain`.
+/// Defaults to `"auto"` when `MELOS_PROTOCOL` is unset or empty so safe args use `text/plain`.
 pub fn build_request_payload(args: &[String]) -> (String, &'static str) {
-    let proto = std::env::var("HIFISAMPLER_PROTOCOL")
+    let proto = std::env::var("MELOS_PROTOCOL")
         .ok()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
@@ -114,7 +116,7 @@ pub fn http_request_loopback(
         .map_err(HttpError::Io)?;
 
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: hifisampler-rs\r\nConnection: close\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: melos-client\r\nConnection: close\r\n"
     );
     if let Some((payload, media_type)) = body {
         req.push_str(&format!(
@@ -175,12 +177,25 @@ fn read_http_response<R: Read>(stream: R) -> Result<HttpResponse, HttpError> {
     let body_bytes = if is_chunked {
         read_chunked_body(&mut reader)?
     } else if let Some(len) = content_length {
+        if len > MAX_HTTP_RESPONSE_BYTES {
+            return Err(HttpError::Protocol(format!(
+                "Response Content-Length {len} exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
+            )));
+        }
         let mut buf = vec![0u8; len];
         reader.read_exact(&mut buf).map_err(map_read_error)?;
         buf
     } else {
         let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).map_err(map_read_error)?;
+        reader
+            .take((MAX_HTTP_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(map_read_error)?;
+        if buf.len() > MAX_HTTP_RESPONSE_BYTES {
+            return Err(HttpError::Protocol(format!(
+                "Response body exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
+            )));
+        }
         buf
     };
 
@@ -213,6 +228,13 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HttpError> {
                 }
             }
             break;
+        }
+        if size > MAX_HTTP_RESPONSE_BYTES
+            || out.len().saturating_add(size) > MAX_HTTP_RESPONSE_BYTES
+        {
+            return Err(HttpError::Protocol(format!(
+                "Chunked response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes"
+            )));
         }
         let mut chunk = vec![0u8; size];
         reader.read_exact(&mut chunk).map_err(map_read_error)?;

@@ -138,3 +138,58 @@ pub fn apply_volume_and_peak_limit(render: &mut [f32], volume: f64, peak_limit: 
         }
     }
 }
+
+/// Transparent local lookahead peak limiter (`5 ms` attack lookahead, `60 ms` release) for
+/// continuous multi-note phrases: bit-exact identity (`0.00 ms` fast return) whenever all samples
+/// are within `peak_limit`, and smoothly tames isolated transient spikes without attenuating
+/// unrelated notes elsewhere in the phrase.
+pub fn apply_lookahead_peak_limit(render: &mut [f32], peak_limit: f64, sample_rate: u32) {
+    if render.is_empty() || !peak_limit.is_finite() || peak_limit <= 0.0 {
+        return;
+    }
+    for s in render.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+        }
+    }
+    let max_peak = peak_abs(render);
+    if max_peak <= peak_limit {
+        return;
+    }
+
+    let sr = sample_rate.max(8000) as f64;
+    let lookahead = ((0.005 * sr).round() as usize).max(1);
+    let release_coeff = (-1.0 / (0.060 * sr)).exp();
+    let n = render.len();
+
+    // Compute instantaneous required ceiling gain `req_g[i] <= 1.0`
+    let mut req_g = vec![1.0_f64; n];
+    for (i, &x) in render.iter().enumerate() {
+        let ax = (x as f64).abs();
+        if ax > peak_limit {
+            req_g[i] = peak_limit / ax;
+        }
+    }
+
+    // Backward pass: 5 ms linear attack ramp anticipating upcoming peaks (zero overshoot)
+    let attack_step = 1.0 / (lookahead as f64);
+    let mut env_g = req_g;
+    let mut back_g = 1.0_f64;
+    for i in (0..n).rev() {
+        back_g = (back_g + attack_step).min(1.0).min(env_g[i]);
+        env_g[i] = back_g;
+    }
+
+    // Forward pass: smooth 60 ms exponential release back to unity gain
+    let mut cur_g = env_g[0];
+    for (sample, &target_g) in render.iter_mut().zip(env_g.iter()) {
+        if target_g < cur_g {
+            cur_g = target_g;
+        } else {
+            cur_g = target_g + release_coeff * (cur_g - target_g);
+        }
+        if cur_g < 1.0 {
+            *sample = ((*sample as f64) * cur_g) as f32;
+        }
+    }
+}

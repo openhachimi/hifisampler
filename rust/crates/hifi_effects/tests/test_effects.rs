@@ -556,7 +556,7 @@ fn test_vocal_fry_python_parity_and_shaping() {
     // 2. prepare_vocal_fry_excitation parity on w_fry and mel_mod
     let (ctx_opt, t_mel, thop) = make_fry_fixture(80);
     let ctx = ctx_opt.expect("intentional fry basin must trigger");
-    assert_eq!(ctx.seed, 2106217256);
+    assert_eq!(ctx.seed, 2106466489);
 
     let expected_w_fry_slice = [
         0.0,

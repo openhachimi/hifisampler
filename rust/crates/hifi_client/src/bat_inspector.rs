@@ -2,21 +2,41 @@
 //!
 //! Handles Windows ANSI codepages (Shift-JIS CP932, GBK CP936, etc.) safely without assuming UTF-8.
 
-use std::collections::HashMap;
+use hifi_core::wavtool::parse_sample_rate_override;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Returns true if `resamp_path` refers to a `melos` phrase-capable resampler executable
+/// (excluding `melos-wavtool` and external engines like `moresampler`, `doppeltler`, `hifisampler`).
+pub fn is_melos_resampler_path(resamp_path: &str) -> bool {
+    let fname = file_name_cmp(resamp_path);
+    if fname.is_empty() {
+        return false;
+    }
+    let stem = fname.rsplit_once('.').map_or(fname.as_str(), |(s, _)| s);
+    !stem.contains("wavtool")
+        && (stem == "melos" || stem.starts_with("melos-") || stem.starts_with("melos_"))
+}
 
 #[derive(Debug, Clone)]
 pub struct BatInspection {
     pub bat_path: PathBuf,
     pub batch_id: u64,
+    pub bat_mtime_ns: i128,
     pub mtime_age_secs: Option<u64>,
     pub tool_path: Option<String>,
     pub output_path: Option<String>,
+    pub sample_rate: Option<u32>,
     pub expected_steps: usize,
+    pub has_any_melos_resampler: bool,
+    pub has_any_external_resampler: bool,
     pub resampler_args_by_out: HashMap<String, Vec<String>>,
     pub resampler_args_by_name: HashMap<String, Vec<String>>,
+    pub ordered_melos_jobs: Vec<Vec<String>>,
+    pub external_resampler_outs: HashSet<String>,
+    pub external_resampler_names: HashMap<String, bool>,
 }
 
 impl BatInspection {
@@ -28,6 +48,33 @@ impl BatInspection {
         let fname = file_name_cmp(tool);
         let stem = fname.rsplit_once('.').map_or(fname.as_str(), |(s, _)| s);
         stem.starts_with("melos")
+    }
+
+    /// Returns true when `temp.bat` contains zero `melos` resampler steps (e.g. pure external
+    /// engines such as `moresampler`/`doppeltler`/`worldline`, or pure `$direct=True` audio steps)
+    /// and can therefore run 100% standalone without `hifiserver`.
+    pub fn is_pure_non_melos_batch(&self) -> bool {
+        !self.has_any_melos_resampler
+            && (self.has_any_external_resampler
+                || (self.expected_steps > 0 && self.resampler_args_by_out.is_empty()))
+    }
+
+    /// Returns true if `note_out_file` was explicitly produced by a non-Melos `@set resamp=` step.
+    pub fn is_external_resampler_output(&self, note_out_file: &str) -> bool {
+        let norm_key = normalize_cmp_path(note_out_file);
+        if self.external_resampler_outs.contains(&norm_key) {
+            return true;
+        }
+        let name_key = file_name_cmp(note_out_file);
+        if !name_key.is_empty() {
+            if let Some(&stored_bare) = self.external_resampler_names.get(&name_key) {
+                let req_bare = !note_out_file.contains(['\\', '/']);
+                if req_bare || stored_bare {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Returns true if `out_file` matches `@set output=` (resolved path or filename) inside `temp.bat`.
@@ -71,11 +118,32 @@ impl BatInspection {
         }
     }
 
-    /// Returns true if the phrase output WAV declared in `temp.bat` already exists on disk
-    /// (which indicates `temp.bat` finished a prior render or is stale).
+    /// Returns true if the phrase output WAV declared in `temp.bat` already exists on disk AND
+    /// was modified at or after `temp.bat`'s own timestamp (indicating this `temp.bat` already
+    /// finished rendering, while ignoring older `temp.wav` leftovers from classic `utau.exe`).
     pub fn phrase_output_exists_on_disk(&self) -> bool {
-        self.resolved_phrase_output_path()
-            .is_some_and(|p| p.is_file())
+        let Some(p) = self.resolved_phrase_output_path() else {
+            return false;
+        };
+        let Ok(meta) = fs::metadata(&p) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        if self.bat_mtime_ns <= 0 {
+            return true;
+        }
+        match meta.modified() {
+            Ok(mt) => {
+                let out_ns = match mt.duration_since(UNIX_EPOCH) {
+                    Ok(d) => d.as_nanos() as i128,
+                    Err(e) => -(e.duration().as_nanos() as i128),
+                };
+                out_ns >= self.bat_mtime_ns
+            }
+            Err(_) => true,
+        }
     }
 
     /// Returns true only when `temp.bat` belongs to an active, in-flight `melos-wavtool` batch
@@ -149,6 +217,42 @@ impl BatInspection {
             }
         }
         None
+    }
+
+    /// When `current_out_file` is the FIRST unrendered Melos note in `temp.bat`, returns the
+    /// remaining unrendered Melos jobs (`1..N-1`, capped at `128`) so `melos.exe` on Step 0 can
+    /// trigger concurrent server-side L1 prefetching (`POST /phrase/prefetch`).
+    pub fn upcoming_prefetch_jobs_if_first_active(
+        &self,
+        current_out_file: &str,
+    ) -> Option<Vec<Vec<String>>> {
+        if self.ordered_melos_jobs.len() < 2 {
+            return None;
+        }
+        let unrendered: Vec<&Vec<String>> = self
+            .ordered_melos_jobs
+            .iter()
+            .filter(|job| {
+                job.get(1).is_some_and(|out| {
+                    let p = Path::new(out);
+                    !p.is_file() || fs::metadata(p).is_ok_and(|m| m.len() <= 256)
+                })
+            })
+            .collect();
+        if unrendered.len() < 2 {
+            return None;
+        }
+        let first_out = unrendered[0].get(1)?;
+        if !paths_match_or_same_filename(first_out, current_out_file) {
+            return None;
+        }
+        Some(
+            unrendered[1..]
+                .iter()
+                .take(128)
+                .map(|&j| j.clone())
+                .collect(),
+        )
     }
 }
 
@@ -490,8 +594,13 @@ pub fn parse_temp_bat_bytes(
     let text = decode_bat_bytes_smart(bytes, codepage, bat_dir);
     let mut vars: HashMap<String, String> = HashMap::new();
     let mut expected_steps = 0usize;
+    let mut has_any_melos_resampler = false;
+    let mut has_any_external_resampler = false;
     let mut resampler_args_by_out: HashMap<String, Vec<String>> = HashMap::new();
     let mut resampler_args_by_name: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ordered_melos_jobs: Vec<Vec<String>> = Vec::new();
+    let mut external_resampler_outs: HashSet<String> = HashSet::new();
+    let mut external_resampler_names: HashMap<String, bool> = HashMap::new();
 
     for (line_idx, raw_line) in text.lines().enumerate() {
         let no_bom = if line_idx == 0 {
@@ -512,8 +621,13 @@ pub fn parse_temp_bat_bytes(
         }
 
         if let Some(after_set) = strip_prefix_ci(line, "set ") {
-            if let Some((k, v)) = after_set.split_once('=') {
-                let key = k.trim().to_ascii_lowercase();
+            let trimmed_set = after_set.trim();
+            let unquoted_set = trimmed_set
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(trimmed_set);
+            if let Some((k, v)) = unquoted_set.split_once('=') {
+                let key = k.trim().trim_matches('"').to_ascii_lowercase();
                 let expanded_val = expand_batch_vars(v.trim(), &vars);
                 vars.insert(key, expanded_val);
             }
@@ -542,63 +656,101 @@ pub fn parse_temp_bat_bytes(
                 || file_name_cmp(&target_exp).contains("helper");
             if is_helper {
                 expected_steps += 1;
-                if tokens.len() >= 9 {
-                    let in_wav_raw = expand_batch_vars(&tokens[1], &vars)
-                        .trim_matches('"')
-                        .to_string();
-                    let in_wav = resolve_against_bat_dir(&in_wav_raw, bat_dir);
-                    let tone = tokens[2].clone();
-                    let offset = tokens[5].clone();
-                    let dur_req = tokens[6].clone();
-                    let consonant = tokens[7].clone();
-                    let cutoff = tokens[8].clone();
+                let resamp_val = vars
+                    .get("resamp")
+                    .map(|v| v.trim().trim_matches('"'))
+                    .unwrap_or("");
+                let is_explicit_external =
+                    !resamp_val.is_empty() && !is_melos_resampler_path(resamp_val);
+                if is_explicit_external {
+                    has_any_external_resampler = true;
                     let out_wav_raw = vars
                         .get("temp")
                         .map(|v| v.trim_matches('"').to_string())
                         .unwrap_or_default();
                     let out_wav = resolve_against_bat_dir(&out_wav_raw, bat_dir);
-                    let vel = vars
-                        .get("vel")
-                        .map(|v| v.trim_matches('"').to_string())
-                        .unwrap_or_else(|| "100".to_string());
-                    let flag = vars
-                        .get("flag")
-                        .map(|v| v.trim_matches('"').to_string())
-                        .unwrap_or_default();
-
-                    let mut param_toks: Vec<String> = vars
-                        .get("params")
-                        .map(|p| p.split_ascii_whitespace().map(str::to_string).collect())
-                        .unwrap_or_default();
-                    let volume = param_toks.first().cloned().unwrap_or_else(|| "100".into());
-                    let modulation = param_toks.get(1).cloned().unwrap_or_else(|| "0".into());
-                    let tempo = param_toks.get(2).cloned().unwrap_or_else(|| "!100".into());
-                    let pitch_string = if param_toks.len() >= 4 {
-                        param_toks.drain(3..).collect::<Vec<_>>().join("")
-                    } else {
-                        "AA".to_string()
-                    };
-
                     if !out_wav.is_empty() {
-                        let args = vec![
-                            in_wav,
-                            out_wav.clone(),
-                            tone,
-                            vel,
-                            flag,
-                            offset,
-                            dur_req,
-                            consonant,
-                            cutoff,
-                            volume,
-                            modulation,
-                            tempo,
-                            pitch_string,
-                        ];
-                        resampler_args_by_out.insert(normalize_cmp_path(&out_wav), args.clone());
+                        let norm_out = normalize_cmp_path(&out_wav);
+                        resampler_args_by_out.remove(&norm_out);
+                        ordered_melos_jobs
+                            .retain(|j| j.get(1).is_none_or(|o| normalize_cmp_path(o) != norm_out));
+                        external_resampler_outs.insert(norm_out);
                         let fname = file_name_cmp(&out_wav);
                         if !fname.is_empty() {
-                            resampler_args_by_name.insert(fname, args);
+                            resampler_args_by_name.remove(&fname);
+                            external_resampler_names
+                                .insert(fname, !out_wav_raw.contains(['\\', '/']));
+                        }
+                    }
+                } else {
+                    if !resamp_val.is_empty() {
+                        has_any_melos_resampler = true;
+                    }
+                    if tokens.len() >= 9 {
+                        let in_wav_raw = expand_batch_vars(&tokens[1], &vars)
+                            .trim_matches('"')
+                            .to_string();
+                        let in_wav = resolve_against_bat_dir(&in_wav_raw, bat_dir);
+                        let tone = tokens[2].clone();
+                        let offset = tokens[5].clone();
+                        let dur_req = tokens[6].clone();
+                        let consonant = tokens[7].clone();
+                        let cutoff = tokens[8].clone();
+                        let out_wav_raw = vars
+                            .get("temp")
+                            .map(|v| v.trim_matches('"').to_string())
+                            .unwrap_or_default();
+                        let out_wav = resolve_against_bat_dir(&out_wav_raw, bat_dir);
+                        let vel = vars
+                            .get("vel")
+                            .map(|v| v.trim_matches('"').to_string())
+                            .unwrap_or_else(|| "100".to_string());
+                        let flag = vars
+                            .get("flag")
+                            .map(|v| v.trim_matches('"').to_string())
+                            .unwrap_or_default();
+
+                        let mut param_toks: Vec<String> = vars
+                            .get("params")
+                            .map(|p| p.split_ascii_whitespace().map(str::to_string).collect())
+                            .unwrap_or_default();
+                        let volume = param_toks.first().cloned().unwrap_or_else(|| "100".into());
+                        let modulation = param_toks.get(1).cloned().unwrap_or_else(|| "0".into());
+                        let tempo = param_toks.get(2).cloned().unwrap_or_else(|| "!100".into());
+                        let pitch_string = if param_toks.len() >= 4 {
+                            param_toks.drain(3..).collect::<Vec<_>>().join("")
+                        } else {
+                            "AA".to_string()
+                        };
+
+                        if !out_wav.is_empty() {
+                            let args = vec![
+                                in_wav,
+                                out_wav.clone(),
+                                tone,
+                                vel,
+                                flag,
+                                offset,
+                                dur_req,
+                                consonant,
+                                cutoff,
+                                volume,
+                                modulation,
+                                tempo,
+                                pitch_string,
+                            ];
+                            let norm_out = normalize_cmp_path(&out_wav);
+                            external_resampler_outs.remove(&norm_out);
+                            ordered_melos_jobs.retain(|j| {
+                                j.get(1).is_none_or(|o| normalize_cmp_path(o) != norm_out)
+                            });
+                            ordered_melos_jobs.push(args.clone());
+                            resampler_args_by_out.insert(norm_out, args.clone());
+                            let fname = file_name_cmp(&out_wav);
+                            if !fname.is_empty() {
+                                external_resampler_names.remove(&fname);
+                                resampler_args_by_name.insert(fname, args);
+                            }
                         }
                     }
                 }
@@ -627,16 +779,26 @@ pub fn parse_temp_bat_bytes(
         .get("output")
         .map(|s| s.trim_matches('"').to_string())
         .filter(|s| !s.is_empty());
+    let sample_rate = vars
+        .get("samples")
+        .and_then(|s| parse_sample_rate_override(s));
 
     BatInspection {
         bat_path,
         batch_id,
+        bat_mtime_ns: mtime_ns,
         mtime_age_secs: None,
         tool_path,
         output_path,
+        sample_rate,
         expected_steps,
+        has_any_melos_resampler,
+        has_any_external_resampler,
         resampler_args_by_out,
         resampler_args_by_name,
+        ordered_melos_jobs,
+        external_resampler_outs,
+        external_resampler_names,
     }
 }
 
@@ -667,7 +829,10 @@ fn inspection_matches_targets(
     }
     for p in [primary_path, secondary_path].into_iter().flatten() {
         let s = p.to_string_lossy();
-        if info.matches_phrase_output(&s) || info.references_resampler_output(&s) {
+        if info.matches_phrase_output(&s)
+            || info.references_resampler_output(&s)
+            || info.is_external_resampler_output(&s)
+        {
             return true;
         }
     }
@@ -915,5 +1080,71 @@ mod tests {
             .is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distinguishes_melos_vs_external_resamplers_in_pure_and_mixed_batches() {
+        assert!(is_melos_resampler_path(r"C:\Resamplers\melos.exe"));
+        assert!(is_melos_resampler_path("/usr/local/bin/melos"));
+        assert!(is_melos_resampler_path(r"C:\Resamplers\melos-0.2.1.exe"));
+        assert!(!is_melos_resampler_path(r"C:\Wavtools\melos-wavtool.exe"));
+        assert!(!is_melos_resampler_path(r"C:\Resamplers\moresampler.exe"));
+        assert!(!is_melos_resampler_path(r"C:\Resamplers\doppeltler.exe"));
+        assert!(!is_melos_resampler_path(r"C:\Resamplers\hifisampler.exe"));
+
+        // 1. Pure external resampler batch (moresampler + doppeltler)
+        let pure_ext = b"@set samples=48000\r\n\
+            @set oto=C:\\Voice\r\n\
+            @set tool=C:\\Wavtools\\melos-wavtool.exe\r\n\
+            @set output=cat-ext.wav\r\n\
+            @set helper=temp_helper.bat\r\n\
+            @set cachedir=C:\\Cache\r\n\
+            @set resamp=C:\\Resamplers\\moresampler.exe\r\n\
+            @set params=100 0 !120 AA\r\n\
+            @set flag=\"Mt50\"\r\n\
+            @set vel=100\r\n\
+            @set temp=\"%cachedir%\\ext-0.wav\"\r\n\
+            @call %helper% \"%oto%\\a.wav\" C4 480@120 0 0 300 0 0 0\r\n\
+            @set resamp=C:\\Resamplers\\doppeltler.exe\r\n\
+            @set temp=\"%cachedir%\\ext-1.wav\"\r\n\
+            @call %helper% \"%oto%\\i.wav\" D4 480@120 0 0 300 0 0 1\r\n";
+        let ext_info = parse_temp_bat_bytes(PathBuf::from(r"C:\Cache\temp.bat"), pure_ext, 555, 0);
+        assert!(ext_info.is_pure_non_melos_batch());
+        assert_eq!(ext_info.sample_rate, Some(48_000));
+        assert_eq!(ext_info.expected_steps, 2);
+        assert!(ext_info.is_external_resampler_output(r"C:\Cache\ext-0.wav"));
+        assert!(ext_info.is_external_resampler_output(r"C:\Cache\ext-1.wav"));
+        assert!(ext_info
+            .find_fallback_resampler_args(r"C:\Cache\ext-0.wav")
+            .is_none());
+
+        // 2. Mixed batch (melos.exe + moresampler.exe in same temp.bat)
+        let mixed = b"@set oto=C:\\Voice\r\n\
+            @set tool=C:\\Wavtools\\melos-wavtool.exe\r\n\
+            @set output=cat-mixed.wav\r\n\
+            @set helper=temp_helper.bat\r\n\
+            @set cachedir=C:\\Cache\r\n\
+            @set resamp=C:\\Resamplers\\melos.exe\r\n\
+            @set params=100 0 !120 AA\r\n\
+            @set flag=\"Ht25\"\r\n\
+            @set vel=100\r\n\
+            @set temp=\"%cachedir%\\mel-0.wav\"\r\n\
+            @call %helper% \"%oto%\\a.wav\" C4 480@120 0 0 300 0 0 0\r\n\
+            @set resamp=C:\\Resamplers\\moresampler.exe\r\n\
+            @set flag=\"Mt80\"\r\n\
+            @set temp=\"%cachedir%\\ext-1.wav\"\r\n\
+            @call %helper% \"%oto%\\i.wav\" D4 480@120 0 0 300 0 0 1\r\n";
+        let mix_info = parse_temp_bat_bytes(PathBuf::from(r"C:\Cache\temp.bat"), mixed, 777, 0);
+        assert!(!mix_info.is_pure_non_melos_batch());
+        assert!(mix_info.has_any_melos_resampler);
+        assert!(mix_info.has_any_external_resampler);
+        assert!(mix_info
+            .find_fallback_resampler_args(r"C:\Cache\mel-0.wav")
+            .is_some());
+        assert!(!mix_info.is_external_resampler_output(r"C:\Cache\mel-0.wav"));
+        assert!(mix_info
+            .find_fallback_resampler_args(r"C:\Cache\ext-1.wav")
+            .is_none());
+        assert!(mix_info.is_external_resampler_output(r"C:\Cache\ext-1.wav"));
     }
 }

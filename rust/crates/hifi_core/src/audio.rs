@@ -169,45 +169,186 @@ pub fn read_wav_raw(path: &Path) -> Result<AudioBuffer, AudioError> {
     read_wav_with_target_rate(path, None)
 }
 
+struct DecodedRawWav {
+    channels: u16,
+    sample_rate: u32,
+    samples: Vec<f32>,
+}
+
+/// Attempts to decode a 64-bit IEEE Float WAV (`wFormatTag = 3` or `WAVE_FORMAT_EXTENSIBLE`
+/// IEEE Float subtype) that `hound` rejects as `hound::Error::Unsupported`.
+fn try_read_ieee_float64_wav(path: &Path) -> Option<Result<DecodedRawWav, AudioError>> {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+
+    const IEEE_FLOAT_GUID_TAIL: &[u8; 14] =
+        b"\x00\x00\x00\x00\x10\x00\x80\x00\x00\xAA\x00\x38\x9B\x71";
+    const MAX_FLOAT64_DATA_BYTES: u64 = 512 * 1024 * 1024;
+
+    let file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut r = BufReader::new(file);
+    let mut riff = [0u8; 12];
+    r.read_exact(&mut riff).ok()?;
+    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+        return None;
+    }
+
+    let mut fmt_info: Option<(u16, u32)> = None;
+    loop {
+        let mut chdr = [0u8; 8];
+        if r.read_exact(&mut chdr).is_err() {
+            break;
+        }
+        let cid = &chdr[0..4];
+        let csize = u32::from_le_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]) as u64;
+
+        if cid == b"fmt " {
+            if !(16..=4096).contains(&csize) {
+                return None;
+            }
+            let mut fbuf = vec![0u8; csize as usize];
+            r.read_exact(&mut fbuf).ok()?;
+            if (csize & 1) == 1 {
+                let _ = r.seek(SeekFrom::Current(1));
+            }
+            let tag = u16::from_le_bytes([fbuf[0], fbuf[1]]);
+            let channels = u16::from_le_bytes([fbuf[2], fbuf[3]]);
+            let sample_rate = u32::from_le_bytes([fbuf[4], fbuf[5], fbuf[6], fbuf[7]]);
+            let bits = u16::from_le_bytes([fbuf[14], fbuf[15]]);
+            let is_f64 = bits == 64
+                && (tag == 3
+                    || (tag == 0xFFFE
+                        && fbuf.len() >= 40
+                        && u16::from_le_bytes([fbuf[24], fbuf[25]]) == 3
+                        && &fbuf[26..40] == IEEE_FLOAT_GUID_TAIL));
+            if !is_f64 {
+                return None;
+            }
+            if channels == 0 {
+                return Some(Err(AudioError::InvalidChannelCount(0)));
+            }
+            if sample_rate == 0 {
+                return Some(Err(AudioError::InvalidSampleRate(0)));
+            }
+            fmt_info = Some((channels, sample_rate));
+        } else if cid == b"data" {
+            let (channels, sample_rate) = fmt_info?;
+            let avail = file_len.min(MAX_FLOAT64_DATA_BYTES);
+            let byte_len = csize.min(avail);
+            let n_samples = (byte_len / 8) as usize;
+            let mut out = Vec::with_capacity(n_samples);
+            let mut b8 = [0u8; 8];
+            for _ in 0..n_samples {
+                if let Err(e) = r.read_exact(&mut b8) {
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof && !out.is_empty() {
+                        break;
+                    }
+                    return Some(Err(AudioError::Io(e)));
+                }
+                let f = f64::from_le_bytes(b8) as f32;
+                out.push(if f.is_finite() { f } else { 0.0 });
+            }
+            return Some(Ok(DecodedRawWav {
+                channels,
+                sample_rate,
+                samples: out,
+            }));
+        } else {
+            let skip = csize.saturating_add(csize & 1);
+            if i64::try_from(skip)
+                .ok()
+                .and_then(|s| r.seek(SeekFrom::Current(s)).ok())
+                .is_none()
+            {
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn collect_hound_samples<S, F>(
+    iter: hound::WavSamples<'_, std::io::BufReader<File>, S>,
+    mut to_f32: F,
+) -> Result<Vec<f32>, hound::Error>
+where
+    S: hound::Sample,
+    F: FnMut(S) -> f32,
+{
+    let mut out = Vec::with_capacity(iter.len());
+    for item in iter {
+        match item {
+            Ok(v) => out.push(to_f32(v)),
+            Err(hound::Error::IoError(ref io_err))
+                if io_err.kind() == std::io::ErrorKind::UnexpectedEof && !out.is_empty() =>
+            {
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
 /// Reads a WAV audio file into an `AudioBuffer`, optionally resampling to `target_sample_rate`.
 pub fn read_wav_with_target_rate(
     path: &Path,
     target_sample_rate: Option<u32>,
 ) -> Result<AudioBuffer, AudioError> {
     let resolved = resolve_audio_path(path)?;
-    let mut reader = WavReader::open(&resolved)?;
-    let spec = reader.spec();
-
-    if spec.channels == 0 {
-        return Err(AudioError::InvalidChannelCount(0));
-    }
-    if spec.sample_rate == 0 {
-        return Err(AudioError::InvalidSampleRate(0));
-    }
-
-    let channels = spec.channels as usize;
-    let raw_samples: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
-        (SampleFormat::Float, 32) => reader.samples::<f32>().collect::<Result<Vec<f32>, _>>()?,
-        (SampleFormat::Int, 16) => reader
-            .samples::<i16>()
-            .map(|s| s.map(|v| v as f32 / 32768.0))
-            .collect::<Result<Vec<f32>, _>>()?,
-        (SampleFormat::Int, 24) => reader
-            .samples::<i32>()
-            .map(|s| s.map(|v| v as f32 / 8388608.0))
-            .collect::<Result<Vec<f32>, _>>()?,
-        (SampleFormat::Int, 32) => reader
-            .samples::<i32>()
-            .map(|s| s.map(|v| (v as f64 / 2147483648.0) as f32))
-            .collect::<Result<Vec<f32>, _>>()?,
-        (SampleFormat::Int, 8) => reader
-            .samples::<i8>()
-            .map(|s| s.map(|v| v as f32 / 128.0))
-            .collect::<Result<Vec<f32>, _>>()?,
-        (format, bits) => {
-            return Err(AudioError::UnsupportedFormat { format, bits });
-        }
-    };
+    let (channels, src_sample_rate, raw_samples): (usize, u32, Vec<f32>) =
+        match WavReader::open(&resolved) {
+            Ok(mut reader) => {
+                let spec = reader.spec();
+                if spec.channels == 0 {
+                    return Err(AudioError::InvalidChannelCount(0));
+                }
+                if spec.sample_rate == 0 {
+                    return Err(AudioError::InvalidSampleRate(0));
+                }
+                let samples: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+                    (SampleFormat::Float, 32) => {
+                        collect_hound_samples(reader.samples::<f32>(), |v| {
+                            if v.is_finite() {
+                                v
+                            } else {
+                                0.0
+                            }
+                        })?
+                    }
+                    (SampleFormat::Int, 16) => {
+                        collect_hound_samples(reader.samples::<i16>(), |v| v as f32 / 32768.0)?
+                    }
+                    (SampleFormat::Int, 24) => {
+                        collect_hound_samples(reader.samples::<i32>(), |v| v as f32 / 8388608.0)?
+                    }
+                    (SampleFormat::Int, 32) => {
+                        collect_hound_samples(reader.samples::<i32>(), |v| {
+                            (v as f64 / 2147483648.0) as f32
+                        })?
+                    }
+                    (SampleFormat::Int, 8) => {
+                        collect_hound_samples(reader.samples::<i8>(), |v| v as f32 / 128.0)?
+                    }
+                    (format, bits) => {
+                        return Err(AudioError::UnsupportedFormat { format, bits });
+                    }
+                };
+                (spec.channels as usize, spec.sample_rate, samples)
+            }
+            Err(e @ (hound::Error::Unsupported | hound::Error::FormatError(_))) => {
+                match try_read_ieee_float64_wav(&resolved) {
+                    Some(Ok(decoded)) => (
+                        decoded.channels as usize,
+                        decoded.sample_rate,
+                        decoded.samples,
+                    ),
+                    Some(Err(err)) => return Err(err),
+                    None => return Err(AudioError::Hound(e)),
+                }
+            }
+            Err(e) => return Err(AudioError::Hound(e)),
+        };
 
     // Arithmetic mean downmixing across channels
     let mono_samples = if channels == 1 {
@@ -226,9 +367,9 @@ pub fn read_wav_with_target_rate(
         if target_sr == 0 {
             return Err(AudioError::InvalidSampleRate(0));
         }
-        if spec.sample_rate != target_sr {
+        if src_sample_rate != target_sr {
             let resampled =
-                hifi_lufs::resample_poly_fast(&mono_samples, spec.sample_rate, target_sr)?;
+                hifi_lufs::resample_poly_fast(&mono_samples, src_sample_rate, target_sr)?;
             return Ok(AudioBuffer {
                 samples: resampled,
                 sample_rate: target_sr,
@@ -239,7 +380,7 @@ pub fn read_wav_with_target_rate(
 
     Ok(AudioBuffer {
         samples: mono_samples,
-        sample_rate: spec.sample_rate,
+        sample_rate: src_sample_rate,
         channels: 1,
     })
 }

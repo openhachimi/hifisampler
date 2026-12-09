@@ -65,9 +65,13 @@ pub fn physical_cpu_count() -> usize {
     (logical / 2).max(1)
 }
 
-/// Runtime server & DSP configuration loaded from `config.yaml` / `config.default.yaml`.
+pub const MELOS_SERVER_CONFIG_FILE: &str = "melos-server.yaml";
+pub const MELOS_SERVER_DEFAULT_CONFIG_FILE: &str = "melos-server.default.yaml";
+
+/// Runtime server & DSP configuration loaded from `melos-server.yaml` / `melos-server.default.yaml`.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    pub port: Option<u16>,
     pub sample_rate: u32,
     pub win_size: usize,
     pub hop_size: usize,
@@ -89,6 +93,8 @@ pub struct ServerConfig {
     pub max_workers: MaxWorkersConfig,
     pub device: String,
     pub device_preference: DevicePreference,
+    pub hnsep_device: Option<String>,
+    pub hnsep_device_preference: Option<DevicePreference>,
     pub fp16: bool,
     pub idle_timeout: u64,
 }
@@ -96,6 +102,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            port: None,
             sample_rate: 44100,
             win_size: 2048,
             hop_size: 512,
@@ -107,7 +114,7 @@ impl Default for ServerConfig {
             fill: 6,
             vocoder_path: "./pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx".to_string(),
             model_type: "onnx".to_string(),
-            hnsep_model_path: "./hnsep/vr/model_fp16.onnx".to_string(),
+            hnsep_model_path: "./hnsep/vr/model.onnx".to_string(),
             wave_norm: true,
             trim_silence: true,
             silence_threshold: -52.0,
@@ -117,6 +124,8 @@ impl Default for ServerConfig {
             max_workers: MaxWorkersConfig::Fixed(2),
             device: "auto".to_string(),
             device_preference: DevicePreference::Auto,
+            hnsep_device: None,
+            hnsep_device_preference: None,
             fp16: false,
             idle_timeout: 0,
         }
@@ -152,10 +161,21 @@ impl ServerConfig {
         let flat = flatten_yaml_mapping(&doc);
         self.apply_flat_map(&flat);
         self.device_preference = DevicePreference::parse(&self.device);
+        self.hnsep_device_preference = self
+            .hnsep_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(DevicePreference::parse);
         self.validate()
     }
 
     fn apply_flat_map(&mut self, flat: &HashMap<String, Value>) {
+        if let Some(v) = get_u64(flat, "port") {
+            if (1..=65535).contains(&v) {
+                self.port = Some(v as u16);
+            }
+        }
         if let Some(v) = get_u64(flat, "sample_rate") {
             self.sample_rate = v as u32;
         }
@@ -230,6 +250,9 @@ impl ServerConfig {
         }
         if let Some(v) = get_str(flat, "device") {
             self.device = v;
+        }
+        if let Some(v) = get_str(flat, "hnsep_device") {
+            self.hnsep_device = Some(v);
         }
         if let Some(v) = get_bool(flat, "fp16") {
             self.fp16 = v;
@@ -317,29 +340,31 @@ fn canonicalize_clean(path: &Path) -> PathBuf {
     strip_verbatim_prefix(p)
 }
 
-/// Resolve the server root directory containing `config.yaml` / `config.default.yaml` / models.
+/// Resolve the Melos server root directory containing `melos-server.yaml` / `melos-server.default.yaml` / models.
+/// Strictly ignores `config.yaml` and `HIFISAMPLER_HOME` so Melos never reads Hifisampler settings.
 pub fn resolve_server_root(explicit_config: Option<&Path>) -> PathBuf {
     let has_assets = |dir: &Path| -> bool {
-        dir.join("config.yaml").is_file()
-            || dir.join("config.default.yaml").is_file()
-            || dir.join("hifiserver.py").is_file()
-            || dir
+        dir.join(MELOS_SERVER_CONFIG_FILE).is_file()
+            || dir.join(MELOS_SERVER_DEFAULT_CONFIG_FILE).is_file()
+            || dir.join("melos-start.bat").is_file()
+            || dir.join("melos-start.sh").is_file()
+            || (dir
                 .join("pc_nsf_hifigan_44.1k_hop512_128bin_2025.02")
                 .is_dir()
+                && (dir.join("rust").join("Cargo.toml").is_file()
+                    || !dir.join("hifiserver.py").is_file()))
     };
 
-    for env_key in ["MELOS_HOME", "HIFISAMPLER_HOME"] {
-        if let Ok(home) = std::env::var(env_key) {
-            let p = PathBuf::from(home.trim());
-            if !home.trim().is_empty() && p.is_dir() {
-                return canonicalize_clean(&p);
-            }
+    if let Ok(home) = std::env::var("MELOS_HOME") {
+        let p = PathBuf::from(home.trim());
+        if !home.trim().is_empty() && p.is_dir() {
+            return canonicalize_clean(&p);
         }
     }
 
     if let Some(cfg_path) = explicit_config {
         if let Some(parent) = cfg_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if has_assets(parent) {
+            if parent.is_dir() {
                 return canonicalize_clean(parent);
             }
         }
@@ -361,6 +386,7 @@ pub fn resolve_server_root(explicit_config: Option<&Path>) -> PathBuf {
                     break;
                 }
             }
+            return canonicalize_clean(exe_dir);
         }
     }
 
@@ -374,15 +400,15 @@ pub fn resolve_server_root(explicit_config: Option<&Path>) -> PathBuf {
     PathBuf::from(".")
 }
 
-/// Load `ServerConfig` read-only (`config.default.yaml` base + `config.yaml` or `--config` overlay).
-/// Never modifies `config.yaml` on disk.
+/// Load `ServerConfig` read-only (`melos-server.default.yaml` base + `melos-server.yaml` or `--config` overlay).
+/// Never reads `config.yaml` or modifies configuration files on disk.
 pub fn load_server_config(
     server_root: &Path,
     explicit_config: Option<&Path>,
 ) -> Result<ServerConfig, String> {
     let mut cfg = ServerConfig::default();
 
-    let default_path = server_root.join("config.default.yaml");
+    let default_path = server_root.join(MELOS_SERVER_DEFAULT_CONFIG_FILE);
     if default_path.is_file() {
         let txt = fs::read_to_string(&default_path)
             .map_err(|e| format!("Failed to read '{}': {e}", default_path.display()))?;
@@ -397,7 +423,7 @@ pub fn load_server_config(
         return Ok(cfg);
     }
 
-    let config_path = server_root.join("config.yaml");
+    let config_path = server_root.join(MELOS_SERVER_CONFIG_FILE);
     if config_path.is_file() {
         let txt = fs::read_to_string(&config_path)
             .map_err(|e| format!("Failed to read '{}': {e}", config_path.display()))?;
@@ -406,8 +432,8 @@ pub fn load_server_config(
     } else if default_path.is_file() {
         tracing::info!("Loaded config from: {}", default_path.display());
     } else {
-        tracing::warn!(
-            "Config file {} not found. Using built-in defaults.",
+        tracing::info!(
+            "Config file {} not found. Using built-in Melos defaults.",
             config_path.display()
         );
     }
@@ -415,10 +441,10 @@ pub fn load_server_config(
     Ok(cfg)
 }
 
-/// Resolve a configured model path relative to `server_root` (or CWD if directly found).
+/// Resolve a configured model path strictly relative to `server_root` (never probing arbitrary CWD).
 pub fn resolve_asset_path(server_root: &Path, configured: &str) -> PathBuf {
     let p = PathBuf::from(configured);
-    if p.is_absolute() || p.exists() {
+    if p.is_absolute() {
         return p;
     }
     server_root.join(p)

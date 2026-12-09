@@ -213,7 +213,7 @@ fn test_all_26_flags_and_longest_match_parity_with_python() {
     assert_eq!(default_flags.p_strength(), None);
     assert_eq!(
         default_flags.feature_cache_filename("note"),
-        "note_Hb100_Ht0_Hv100_g0.hifi.bin"
+        "note_Hb100_Ht0_Hv100_g0.melos.bin"
     );
 
     let custom_flags = parse_flags("G0He0AP");
@@ -233,7 +233,7 @@ fn test_all_26_flags_and_longest_match_parity_with_python() {
     assert_eq!(active.p_strength(), Some(0));
     assert_eq!(
         active.feature_cache_filename("sample"),
-        "sample_Hb500_Ho40_Hr-30_Ht50v3_Hv0_g100.hifi.bin"
+        "sample_Hb500_Ho40_Hr-30_Ht50v3_Hv0_g100.melos.bin"
     );
 
     // Verify exact parity with Python util.parse_utau.flag_re on tricky inputs

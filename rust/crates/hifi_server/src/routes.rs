@@ -1,8 +1,8 @@
 use crate::args::split_arguments;
-use crate::phrase_mgr::{PhraseBatchRequest, WavtoolStepRequest};
+use crate::phrase_mgr::{PhraseBatchRequest, PhrasePrefetchRequest, WavtoolStepRequest};
 use crate::resampler::{ResampleEngine, ResampleError};
 use crate::stats::StatsCollector;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -71,18 +71,28 @@ impl AppState {
         let last_ms = self.last_activity_ms.load(Ordering::Acquire);
         Duration::from_millis(now_ms.saturating_sub(last_ms))
     }
-}
 
-struct ActiveJobGuard<'a>(&'a AppState);
-
-impl<'a> ActiveJobGuard<'a> {
-    fn enter(state: &'a AppState) -> Self {
-        state.active_jobs.fetch_add(1, Ordering::AcqRel);
-        Self(state)
+    pub fn total_active_jobs(&self) -> usize {
+        let bg = self
+            .engine
+            .get()
+            .map(|e| e.pending_background_tasks())
+            .unwrap_or(0);
+        self.active_jobs.load(Ordering::Acquire).saturating_add(bg)
     }
 }
 
-impl<'a> Drop for ActiveJobGuard<'a> {
+struct ActiveJobGuard(Arc<AppState>);
+
+impl ActiveJobGuard {
+    fn enter(state: &Arc<AppState>) -> Self {
+        state.active_jobs.fetch_add(1, Ordering::AcqRel);
+        state.touch_activity();
+        Self(Arc::clone(state))
+    }
+}
+
+impl Drop for ActiveJobGuard {
     fn drop(&mut self) {
         self.0.active_jobs.fetch_sub(1, Ordering::AcqRel);
         self.0.touch_activity();
@@ -98,25 +108,37 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(handle_get_root).post(handle_post_root))
         .route("/phrase/prepare", post(handle_post_phrase_prepare))
+        .route("/phrase/prefetch", post(handle_post_phrase_prefetch))
         .route("/phrase/wavtool", post(handle_post_phrase_wavtool))
         .route("/phrase/render", post(handle_post_phrase_render))
         .route("/health", get(handle_health))
         .route("/stats", get(handle_stats))
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state)
 }
 
 async fn handle_get_root(State(state): State<Arc<AppState>>) -> Response {
     state.touch_activity();
     if state.ready.load(Ordering::Acquire) {
-        (StatusCode::OK, "Server Ready").into_response()
+        (
+            StatusCode::OK,
+            [("x-melos-server", "1")],
+            "Melos Server Ready",
+        )
+            .into_response()
     } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "Server Initializing").into_response()
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("x-melos-server", "1")],
+            "Melos Server Initializing",
+        )
+            .into_response()
     }
 }
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
     let ready = state.ready.load(Ordering::Acquire);
-    let active_jobs = state.active_jobs.load(Ordering::Acquire);
+    let active_jobs = state.total_active_jobs();
     let status = if ready {
         StatusCode::OK
     } else {
@@ -124,7 +146,13 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
     };
     (
         status,
-        Json(json!({ "ready": ready, "active_jobs": active_jobs })),
+        Json(json!({
+            "service": "melos-server",
+            "version": env!("CARGO_PKG_VERSION"),
+            "pid": std::process::id(),
+            "ready": ready,
+            "active_jobs": active_jobs,
+        })),
     )
         .into_response()
 }
@@ -134,7 +162,7 @@ async fn handle_stats(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "Forbidden" }))).into_response();
     }
     let ready = state.ready.load(Ordering::Acquire);
-    let active_jobs = state.active_jobs.load(Ordering::Acquire);
+    let active_jobs = state.total_active_jobs();
     let snap = state.stats.snapshot(active_jobs, ready, None);
     (StatusCode::OK, Json(snap)).into_response()
 }
@@ -182,7 +210,7 @@ async fn run_blocking_engine_task<F>(state: Arc<AppState>, note: String, op: F) 
 where
     F: FnOnce(&Arc<StatsCollector>) -> Result<(), ResampleError> + Send + 'static,
 {
-    let _job_guard = ActiveJobGuard::enter(&state);
+    let job_guard = ActiveJobGuard::enter(&state);
     let req_t0 = Instant::now();
 
     let sem = state
@@ -199,6 +227,7 @@ where
 
     let stats = state.stats.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let _job_guard = job_guard;
         let _permit = permit;
         op(&stats)
     })
@@ -301,6 +330,80 @@ async fn handle_post_phrase_prepare(
     .await
 }
 
+async fn handle_post_phrase_prefetch(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    state.touch_activity();
+
+    let engine = match check_post_preconditions(&state, &headers) {
+        Ok(e) => e,
+        Err(resp) => return *resp,
+    };
+
+    let req: PhrasePrefetchRequest = match serde_json::from_str(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            let msg = format!("Bad phrase prefetch JSON payload: {err}");
+            tracing::warn!("{msg}");
+            return (StatusCode::BAD_REQUEST, msg).into_response();
+        }
+    };
+    if req.current_args.len() < 4 {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Bad request arguments: Expected at least 4 UTAU arguments, got {}",
+                req.current_args.len()
+            ),
+        )
+            .into_response();
+    }
+
+    let upcoming: Vec<Vec<String>> = req
+        .upcoming_args
+        .into_iter()
+        .filter(|a| a.len() >= 4)
+        .take(128)
+        .collect();
+    if !upcoming.is_empty() {
+        let bg_state = Arc::clone(&state);
+        let bg_engine = Arc::clone(&engine);
+        tokio::spawn(async move {
+            let sem = bg_state
+                .worker_semaphore
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mut handles = Vec::with_capacity(upcoming.len());
+            for job_args in upcoming {
+                let job_guard = ActiveJobGuard::enter(&bg_state);
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let eng = Arc::clone(&bg_engine);
+                handles.push(tokio::task::spawn_blocking(move || {
+                    let _job_guard = job_guard;
+                    let _permit = permit;
+                    let _ = eng.prefetch_phrase_note(&job_args);
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        });
+    }
+
+    let current = req.current_args;
+    let note = format_note_label(&current[0], &current[1]);
+    tracing::info!("Queued phrase prepare+prefetch {note} ...");
+    run_blocking_engine_task(state, note, move |stats| {
+        engine.prepare_phrase_note(&current, stats)
+    })
+    .await
+}
+
 async fn handle_post_phrase_wavtool(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -372,7 +475,7 @@ pub async fn run_idle_watchdog(state: Arc<AppState>, idle_timeout_secs: u64) {
         tokio::select! {
             _ = tokio::time::sleep(poll_interval) => {
                 if state.ready.load(Ordering::Acquire)
-                    && state.active_jobs.load(Ordering::Acquire) == 0
+                    && state.total_active_jobs() == 0
                     && state.idle_elapsed() >= timeout
                 {
                     tracing::info!(

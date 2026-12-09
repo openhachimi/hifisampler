@@ -22,7 +22,7 @@ impl std::fmt::Display for ResampleError {
     }
 }
 
-/// Build the exact `.hifi.bin` feature cache path matching `backend/resampler.py:99-122`.
+/// Build the exact `.melos.bin` feature cache path for `in_file` and `flags`.
 pub fn build_feature_cache_path(in_file: &Path, flags: &UtauFlags) -> PathBuf {
     let stem = in_file
         .file_stem()
@@ -176,6 +176,20 @@ pub trait ResampleEngine: Send + Sync {
             "Phrase batch rendering is not supported by this engine".into(),
         ))
     }
+
+    /// Pre-computes acoustic features for an upcoming `temp.bat` note into L1 RAM without writing
+    /// stub or sidecar files until the actual note step arrives.
+    fn prefetch_phrase_note(&self, _raw_args: &[String]) -> Result<(), ResampleError> {
+        Ok(())
+    }
+
+    /// Returns the number of asynchronous background I/O tasks (e.g. stub WAV backfills) currently in flight.
+    fn pending_background_tasks(&self) -> usize {
+        0
+    }
+
+    /// Blocks until all queued asynchronous background I/O tasks have finished flushing to disk.
+    fn flush_background_tasks(&self) {}
 }
 
 #[cfg(test)]
@@ -183,7 +197,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cache_filename_matches_python_resampler_exactly() {
+    fn cache_filename_uses_isolated_melos_bin_extension() {
         let wav = Path::new("/tmp/sample.wav");
 
         let f_default = parse_flags("");
@@ -192,7 +206,7 @@ mod tests {
                 .file_name()
                 .unwrap()
                 .to_string_lossy(),
-            "sample_Hb100_Ht0_Hv100_g0.hifi.bin"
+            "sample_Hb100_Ht0_Hv100_g0.melos.bin"
         );
 
         let f_ht = parse_flags("Ht50Ho40Hr-30g-10");
@@ -201,7 +215,7 @@ mod tests {
                 .file_name()
                 .unwrap()
                 .to_string_lossy(),
-            "sample_Hb100_Ho40_Hr-30_Ht50v3_Hv100_g-10.hifi.bin"
+            "sample_Hb100_Ho40_Hr-30_Ht50v3_Hv100_g-10.melos.bin"
         );
     }
 

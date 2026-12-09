@@ -426,10 +426,10 @@ fn spawn_py_onnx_server(repo: &Path, port: u16, log_path: PathBuf) -> Result<Man
 }
 
 fn spawn_rs_server(repo: &Path, port: u16, log_path: PathBuf) -> Result<ManagedChild, String> {
-    let rs_srv = canonical_path_str(&repo.join("rust/target/release/hifiserver.exe"));
+    let rs_srv = canonical_path_str(&repo.join("rust/target/release/melos-server.exe"));
     let port_s = port.to_string();
     let cmd = vec![rs_srv, "--port".to_string(), port_s.clone()];
-    ManagedChild::spawn(&cmd, repo, port, &[("HIFISAMPLER_PORT", &port_s)], log_path)
+    ManagedChild::spawn(&cmd, repo, port, &[("MELOS_PORT", &port_s)], log_path)
 }
 
 fn measure_cli_cold(
@@ -465,8 +465,8 @@ fn measure_cli_cold(
         .current_dir(repo)
         .env("USERPROFILE", &home_s)
         .env("HOME", &home_s)
-        .env("HIFISAMPLER_PORT", &port_s)
-        .env("HIFISAMPLER_HOME", &repo_s)
+        .env("MELOS_PORT", &port_s)
+        .env("MELOS_HOME", &repo_s)
         .output()
         .map_err(|e| format!("Failed to invoke {}: {e}", client_exe.display()))?;
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -528,8 +528,8 @@ fn measure_cli_warm(
             .current_dir(repo)
             .env("USERPROFILE", &home_s)
             .env("HOME", &home_s)
-            .env("HIFISAMPLER_PORT", &port_s)
-            .env("HIFISAMPLER_HOME", &repo_s)
+            .env("MELOS_PORT", &port_s)
+            .env("MELOS_HOME", &repo_s)
             .output()
             .map_err(|e| format!("Warm CLI invoke failed: {e}"))?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -799,13 +799,29 @@ fn run_cli_exe(
     repo_s: &str,
     home_s: &str,
 ) -> Result<(), String> {
-    let output = Command::new(exe)
-        .args(args)
+    run_cli_exe_with_env(exe, args, cwd, port_s, repo_s, home_s, &[])
+}
+
+fn run_cli_exe_with_env(
+    exe: &Path,
+    args: &[String],
+    cwd: &Path,
+    port_s: &str,
+    repo_s: &str,
+    home_s: &str,
+    extra_env: &[(&str, &str)],
+) -> Result<(), String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
         .current_dir(cwd)
         .env("USERPROFILE", home_s)
         .env("HOME", home_s)
-        .env("HIFISAMPLER_PORT", port_s)
-        .env("HIFISAMPLER_HOME", repo_s)
+        .env("MELOS_PORT", port_s)
+        .env("MELOS_HOME", repo_s);
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let output = cmd
         .output()
         .map_err(|e| format!("Failed to invoke {}: {e}", exe.display()))?;
     if !output.status.success() {
@@ -1154,19 +1170,32 @@ fn run_phrase_scenario(
     fs::write(route_b_dir.join("temp.bat"), bat.as_bytes())
         .map_err(|e| format!("Failed to write temp.bat: {e}"))?;
 
+    let tool_env = melos_wavtool_exe.to_string_lossy().into_owned();
+    let out_env = rb_phrase_wav.to_string_lossy().into_owned();
+    let batch_env = [("tool", tool_env.as_str()), ("output", out_env.as_str())];
+
     let stats_rb_before = fetch_stats(rs_srv_port)?;
     let t_rb0 = Instant::now();
     for args in &rb_resampler_calls {
-        run_cli_exe(melos_exe, args, &route_b_dir, &port_s, &repo_s, &home_s)?;
+        run_cli_exe_with_env(
+            melos_exe,
+            args,
+            &route_b_dir,
+            &port_s,
+            &repo_s,
+            &home_s,
+            &batch_env,
+        )?;
     }
     for (idx, args) in rb_wavtool_calls.iter().enumerate() {
-        run_cli_exe(
+        run_cli_exe_with_env(
             melos_wavtool_exe,
             args,
             &route_b_dir,
             &port_s,
             &repo_s,
             &home_s,
+            &batch_env,
         )?;
         if idx + 1 < note_count && rb_phrase_wav.exists() {
             return Err(format!(
@@ -1287,9 +1316,9 @@ fn run_phrase_route_b_benchmark(
     real_vocal_wav: Option<&Path>,
     work_dir: &Path,
 ) -> Result<Vec<PhraseScenarioComparison>, String> {
-    let hifisampler_exe = repo.join("rust/target/release/hifisampler.exe");
     let melos_exe = repo.join("rust/target/release/melos.exe");
     let melos_wavtool_exe = repo.join("rust/target/release/melos-wavtool.exe");
+    let hifisampler_exe = melos_exe.clone();
     if !melos_exe.is_file() || !melos_wavtool_exe.is_file() {
         return Err("Missing melos.exe or melos-wavtool.exe under rust/target/release/".into());
     }
@@ -1357,10 +1386,10 @@ fn main() -> Result<(), String> {
         rust_only
     );
 
-    let rs_client = repo.join("rust/target/release/hifisampler.exe");
     let rs_melos = repo.join("rust/target/release/melos.exe");
+    let rs_client = rs_melos.clone();
     let rs_melos_wavtool = repo.join("rust/target/release/melos-wavtool.exe");
-    let rs_server_bin = repo.join("rust/target/release/hifiserver.exe");
+    let rs_server_bin = repo.join("rust/target/release/melos-server.exe");
     let cs_client = repo.join("hifisampler.exe");
     if !rs_client.is_file() || !rs_server_bin.is_file() {
         return Err("Missing release Rust binaries under rust/target/release/".to_string());

@@ -36,19 +36,15 @@ pub fn resolve_ort_library_candidates(explicit_path: Option<&Path>) -> Vec<PathB
     }
 
     // Executable directory and ancestor workspace/venv roots.
+    // Note: we intentionally do NOT search `env::current_dir()` so untrusted project/voicebank
+    // working directories can never hijack `onnxruntime.dll`.
     if let Ok(exe_path) = env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
             push_dir_ort_candidates(&mut candidates, exe_dir);
             let sub_capi = exe_dir.join("onnxruntime").join("capi");
             push_dir_ort_candidates(&mut candidates, &sub_capi);
-            collect_venv_candidates_upwards(&mut candidates, exe_dir, 6);
+            collect_venv_candidates_upwards(&mut candidates, exe_dir, 8);
         }
-    }
-
-    // Current working directory and ancestor workspace/venv roots.
-    if let Ok(cwd) = env::current_dir() {
-        push_dir_ort_candidates(&mut candidates, &cwd);
-        collect_venv_candidates_upwards(&mut candidates, &cwd, 6);
     }
 
     // Active virtualenv / conda environment variables.
@@ -62,14 +58,69 @@ pub fn resolve_ort_library_candidates(explicit_path: Option<&Path>) -> Vec<PathB
     // Platform-specific ROCm / Homebrew / system library paths.
     collect_system_candidates(&mut candidates);
 
-    // Deduplicate while preserving priority order.
+    let explicit_norm = explicit_path.map(|p| p.to_string_lossy().to_ascii_lowercase());
+
+    // Deduplicate while preserving priority order, filtering out Windows OS Inbox `System32\onnxruntime.dll`.
     let mut unique = Vec::with_capacity(candidates.len());
     for c in candidates {
+        let is_explicit = explicit_norm
+            .as_deref()
+            .is_some_and(|exp| c.to_string_lossy().eq_ignore_ascii_case(exp));
+        if !is_explicit && is_windows_inbox_system_ort(&c) {
+            log::debug!(
+                "Skipping Windows OS Inbox ONNX Runtime candidate '{}'",
+                c.display()
+            );
+            continue;
+        }
         if !unique.contains(&c) {
             unique.push(c);
         }
     }
     unique
+}
+
+fn is_windows_inbox_system_ort(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let norm = path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        if norm == ORT_LIB_NAME {
+            return true;
+        }
+        let mut sys_roots = Vec::with_capacity(3);
+        for key in ["SystemRoot", "WINDIR"] {
+            if let Ok(val) = env::var(key) {
+                let clean = val
+                    .trim()
+                    .trim_end_matches(['\\', '/'])
+                    .replace('/', "\\")
+                    .to_ascii_lowercase();
+                if !clean.is_empty() && !sys_roots.contains(&clean) {
+                    sys_roots.push(clean);
+                }
+            }
+        }
+        if sys_roots.is_empty() {
+            sys_roots.push("c:\\windows".to_string());
+        }
+        for root in sys_roots {
+            for sub in ["system32", "syswow64", "winsxs"] {
+                let prefix = format!("{root}\\{sub}\\");
+                if norm.starts_with(&prefix) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// Resolve the highest-priority existing ONNX Runtime shared library path on disk,
@@ -252,13 +303,12 @@ fn collect_system_candidates(out: &mut Vec<PathBuf>) {
             for entry in env::split_paths(&path_var) {
                 if !entry.as_os_str().is_empty() {
                     let dll = entry.join(ORT_LIB_NAME);
-                    if dll.is_file() {
+                    if !is_windows_inbox_system_ort(&dll) && dll.is_file() {
                         out.push(dll);
                     }
                 }
             }
         }
-        out.push(PathBuf::from(ORT_LIB_NAME));
     }
 }
 
@@ -266,6 +316,8 @@ fn collect_system_candidates(out: &mut Vec<PathBuf>) {
 pub(crate) struct DynamicLibrary {
     #[cfg(target_os = "windows")]
     handle: windows_sys::Win32::Foundation::HMODULE,
+    #[cfg(target_os = "windows")]
+    aux_handles: Vec<windows_sys::Win32::Foundation::HMODULE>,
     #[cfg(not(target_os = "windows"))]
     handle: *mut c_void,
     path: PathBuf,
@@ -349,33 +401,50 @@ impl DynamicLibrary {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::GetLastError;
         use windows_sys::Win32::System::LibraryLoader::{
-            AddDllDirectory, LoadLibraryExW, LoadLibraryW, SetDllDirectoryW,
+            LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
             LOAD_WITH_ALTERED_SEARCH_PATH,
         };
 
-        // Ensure DirectML.dll and onnxruntime_providers_shared.dll next to onnxruntime.dll
-        // are discoverable by the Windows loader before loading onnxruntime.dll.
-        if let Some(parent) = path.parent() {
+        let abs_path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let safe_search_flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+
+        // Preload bundled sibling `DirectML.dll` and `onnxruntime_providers_shared.dll` from
+        // `onnxruntime.dll`'s own directory without mutating process-global `SetDllDirectoryW`,
+        // ensuring bundled DirectML takes precedence over older OS `System32\DirectML.dll`.
+        let mut aux_handles = Vec::new();
+        if let Some(parent) = abs_path.parent() {
             if !parent.as_os_str().is_empty() && parent.is_dir() {
-                let wide_dir: Vec<u16> = parent
-                    .as_os_str()
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                unsafe {
-                    let _ = SetDllDirectoryW(wide_dir.as_ptr());
-                    let _ = AddDllDirectory(wide_dir.as_ptr());
+                for sibling_name in ["onnxruntime_providers_shared.dll", "DirectML.dll"] {
+                    let sib = parent.join(sibling_name);
+                    if sib.is_file() {
+                        let wide_sib: Vec<u16> = sib
+                            .as_os_str()
+                            .encode_wide()
+                            .chain(std::iter::once(0))
+                            .collect();
+                        let h = unsafe {
+                            LoadLibraryExW(
+                                wide_sib.as_ptr(),
+                                std::ptr::null_mut(),
+                                safe_search_flags,
+                            )
+                        };
+                        if !h.is_null() {
+                            aux_handles.push(h);
+                        }
+                    }
                 }
             }
         }
 
-        let wide_path: Vec<u16> = path
+        let wide_path: Vec<u16> = abs_path
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
 
-        let mut handle = unsafe { LoadLibraryW(wide_path.as_ptr()) };
+        let mut handle =
+            unsafe { LoadLibraryExW(wide_path.as_ptr(), std::ptr::null_mut(), safe_search_flags) };
         if handle.is_null() {
             handle = unsafe {
                 LoadLibraryExW(
@@ -387,15 +456,21 @@ impl DynamicLibrary {
         }
         if handle.is_null() {
             let err = unsafe { GetLastError() };
+            for h in aux_handles.into_iter().rev() {
+                unsafe {
+                    let _ = windows_sys::Win32::Foundation::FreeLibrary(h);
+                }
+            }
             return Err(OnnxError::LibraryLoadFailed {
-                path: path.to_path_buf(),
-                reason: format!("LoadLibraryW failed with Win32 error {err}"),
+                path: abs_path,
+                reason: format!("LoadLibraryExW failed with Win32 error {err}"),
             });
         }
 
         Ok(Self {
             handle,
-            path: path.to_path_buf(),
+            aux_handles,
+            path: abs_path,
         })
     }
 
@@ -441,6 +516,11 @@ impl Drop for DynamicLibrary {
         unsafe {
             if !self.handle.is_null() {
                 let _ = windows_sys::Win32::Foundation::FreeLibrary(self.handle);
+            }
+            for h in self.aux_handles.drain(..).rev() {
+                if !h.is_null() {
+                    let _ = windows_sys::Win32::Foundation::FreeLibrary(h);
+                }
             }
         }
         #[cfg(not(target_os = "windows"))]

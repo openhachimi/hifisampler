@@ -106,6 +106,9 @@ pub struct LoudnessNormOptions {
     pub tail_peak_limit_dbfs: f64,
     /// Tail protection mode (default [`TailMode::PreserveRelative`]).
     pub tail_mode: TailMode,
+    /// Exclude the 100 ms trailing silence pad when measuring LUFS on trimmed spans
+    /// (`false` in `Default` for exact Python `util/lufs.py` parity; `true` in Melos resampler).
+    pub exclude_tail_pad_in_measure: bool,
 }
 
 impl Default for LoudnessNormOptions {
@@ -121,6 +124,7 @@ impl Default for LoudnessNormOptions {
             low_level_protect_db: -40.0,
             tail_peak_limit_dbfs: -6.0,
             tail_mode: TailMode::PreserveRelative,
+            exclude_tail_pad_in_measure: false,
         }
     }
 }
@@ -130,6 +134,7 @@ impl LoudnessNormOptions {
     pub fn resampler_default() -> Self {
         Self {
             target_loudness: -16.0,
+            exclude_tail_pad_in_measure: true,
             ..Self::default()
         }
     }
@@ -421,18 +426,24 @@ pub fn apply_envelope_aware_gain(
     Ok(output)
 }
 
-/// Returns `(start_sample, end_sample)` of voiced audio with 100 ms tail padding,
+/// Returns `(start_sample, end_sample_padded, end_sample_unpadded)` of voiced audio
+/// (`end_sample_padded` adds 100 ms tail padding for smooth gain application;
+/// `end_sample_unpadded` covers only the active voiced region for unbiased LUFS measurement),
 /// or `None` if no frames exceed `silence_threshold`.
-fn find_voiced_span(audio: &[f32], rate: u32, silence_threshold: f64) -> Option<(usize, usize)> {
+fn find_voiced_span(
+    audio: &[f32],
+    rate: u32,
+    silence_threshold: f64,
+) -> Option<(usize, usize, usize)> {
     let frame_length = (rate as f64 * 0.02) as usize;
     let hop_length = (rate as f64 * 0.01) as usize;
     if frame_length == 0 || hop_length == 0 || audio.len() < frame_length {
-        return Some((0, audio.len()));
+        return Some((0, audio.len(), audio.len()));
     }
 
     let num_frames = (audio.len() - frame_length) / hop_length + 1;
     if num_frames == 0 {
-        return Some((0, audio.len()));
+        return Some((0, audio.len(), audio.len()));
     }
 
     let mut cs = Vec::with_capacity(audio.len() + 1);
@@ -468,10 +479,15 @@ fn find_voiced_span(audio: &[f32], rate: u32, silence_threshold: f64) -> Option<
 
     let padding_frames = ((rate as f64 * 0.1) as usize) / hop_length;
     let start_sample = first * hop_length;
-    let end_sample = audio
+    let end_unpadded = audio.len().min(last * hop_length + frame_length);
+    let end_padded = audio
         .len()
         .min((last + 1 + padding_frames) * hop_length + frame_length);
-    Some((start_sample, end_sample))
+    Some((
+        start_sample,
+        end_padded,
+        end_unpadded.max(start_sample + 1).min(end_padded),
+    ))
 }
 
 /// Pads `work_audio` on the right up to `min_samples` using `numpy.pad(..., mode="reflect")`
@@ -515,7 +531,7 @@ fn compute_lufs_gain_and_span(
         return Err(LufsError::InvalidBlockSize(opts.block_size));
     }
 
-    if original.is_empty() {
+    if original.is_empty() || !opts.strength.is_finite() || !opts.target_loudness.is_finite() {
         return Ok(LufsGainPlan {
             span: None,
             target_gain: 1.0,
@@ -524,7 +540,8 @@ fn compute_lufs_gain_and_span(
     }
 
     let peak_abs = original.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
-    if peak_abs < 1e-8 || opts.strength < 0.01 {
+    let clamped_strength = opts.strength.clamp(0.0, 100.0);
+    if peak_abs < 1e-8 || clamped_strength < 0.01 {
         return Ok(LufsGainPlan {
             span: None,
             target_gain: 1.0,
@@ -533,11 +550,16 @@ fn compute_lufs_gain_and_span(
     }
 
     let mut span: Option<(usize, usize)> = None;
-    let work_audio: &[f32] = if opts.trim_silence {
+    let measure_audio: &[f32] = if opts.trim_silence {
         match find_voiced_span(original, rate, opts.silence_threshold) {
-            Some((start, end)) => {
-                span = Some((start, end));
-                let slice = &original[start..end];
+            Some((start, end_padded, end_unpadded)) => {
+                span = Some((start, end_padded));
+                let measure_end = if opts.exclude_tail_pad_in_measure {
+                    end_unpadded
+                } else {
+                    end_padded
+                };
+                let slice = &original[start..measure_end];
                 let slice_peak = slice.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
                 if slice.is_empty() || slice_peak < 1e-8 {
                     return Ok(LufsGainPlan {
@@ -560,12 +582,12 @@ fn compute_lufs_gain_and_span(
         original
     };
 
-    let min_samples = ((rate as f64 * opts.block_size) as usize).max(1);
-    let current_lufs = if work_audio.len() < min_samples {
-        let padded = pad_short_for_measurement(work_audio, min_samples);
+    let min_samples = ((rate as f64 * opts.block_size).round_ties_even() as usize).max(1);
+    let current_lufs = if measure_audio.len() < min_samples {
+        let padded = pad_short_for_measurement(measure_audio, min_samples);
         measure_lufs_multichannel(&padded, rate, 1, opts.block_size)?
     } else {
-        measure_lufs_multichannel(work_audio, rate, 1, opts.block_size)?
+        measure_lufs_multichannel(measure_audio, rate, 1, opts.block_size)?
     };
 
     if !current_lufs.is_finite() {
@@ -577,11 +599,14 @@ fn compute_lufs_gain_and_span(
     }
 
     let final_loudness =
-        current_lufs + (opts.target_loudness - current_lufs) * opts.strength / 100.0;
-    let mut gain_db = final_loudness - current_lufs;
-    if let Some(max_b) = opts.max_boost_db {
+        current_lufs + (opts.target_loudness - current_lufs) * clamped_strength / 100.0;
+    // Continuous soft gate across [-68..-56 LUFS] prevents abrupt 0 -> +18 dB cliff near -70 LUFS
+    let soft_gate = ((current_lufs + 68.0) / 12.0).clamp(0.0, 1.0);
+    let mut gain_db = (final_loudness - current_lufs) * soft_gate;
+    if let Some(max_b) = opts.max_boost_db.filter(|b| b.is_finite()) {
         gain_db = gain_db.min(max_b);
     }
+    gain_db = gain_db.max(-40.0);
     let target_gain = 10.0_f64.powf(gain_db / 20.0);
     Ok(LufsGainPlan {
         span,

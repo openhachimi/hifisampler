@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Melos release tag (even minor version, e.g. v0.2.1)'
+        description: 'Melos release tag (even minor version, e.g. v0.2.2)'
         required: true
-        default: 'v0.2.1'
+        default: 'v0.2.2'
       models_tag:
         description: 'Release tag containing pre-packaged melos-*-win64-dml.zip ONNX weights'
         required: true
@@ -17,7 +17,7 @@ on:
         default: 'all'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   select-matrix:
@@ -58,13 +58,17 @@ jobs:
     name: Build & Package Melos (${{ matrix.id }})
     needs: select-matrix
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.select-matrix.outputs.matrix) }}
 
     steps:
-      - name: Checkout melos branch / tag
+      - name: Checkout melos release ref
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -84,10 +88,11 @@ jobs:
       - name: Download ONNX model weights from ${{ inputs.models_tag }}
         env:
           GH_TOKEN: ${{ github.token }}
+          MODELS_TAG: ${{ inputs.models_tag }}
         shell: bash
         run: |
           set -e
-          gh release download "${{ inputs.models_tag }}" -p "melos-*-win64-dml.zip" -O models_bundle.zip --clobber
+          gh release download "$MODELS_TAG" -p "melos-*-win64-dml.zip" -O models_bundle.zip --clobber
           if [ -x ".venv/Scripts/python.exe" ]; then
             PY=".venv/Scripts/python.exe"
           else
@@ -123,7 +128,10 @@ jobs:
           cargo test -p hifi_server --test server_integration --test test_phrase_pipeline --release
           cargo build --release -p hifi_server -p hifi_client
 
-      - name: Package Melos archives and run 3-stage isolated smoke test (${{ matrix.pkg_platform }})
+      - name: Package Melos archives and run 4-stage isolated smoke test (${{ matrix.pkg_platform }})
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          PKG_PLATFORM: ${{ matrix.pkg_platform }}
         shell: bash
         run: |
           set -e
@@ -134,8 +142,8 @@ jobs:
           fi
           ORT_DIR="$("$PY" -c "import pathlib, onnxruntime; print(pathlib.Path(onnxruntime.__file__).resolve().parent)")"
           "$PY" ./scripts/package_melos_release.py \
-            --version "${{ inputs.tag }}" \
-            --platform "${{ matrix.pkg_platform }}" \
+            --version "$RELEASE_TAG" \
+            --platform "$PKG_PLATFORM" \
             --ort-dir "$ORT_DIR" \
             --models-root "$PWD" \
             --out-dir "$PWD/dist"
@@ -143,7 +151,9 @@ jobs:
       - name: Upload Melos release assets to ${{ inputs.tag }}
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
         shell: bash
         run: |
           set -e
-          gh release upload "${{ inputs.tag }}" dist/melos-* --clobber
+          cp ./rust/melos.yaml dist/melos.yaml
+          gh release upload "$RELEASE_TAG" dist/melos-* dist/melos.yaml dist/summary-*.json --clobber

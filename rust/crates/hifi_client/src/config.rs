@@ -3,24 +3,52 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PORT: u16 = 8574;
+pub const MELOS_SERVER_CONFIG_FILE: &str = "melos-server.yaml";
+pub const MELOS_SERVER_DEFAULT_CONFIG_FILE: &str = "melos-server.default.yaml";
 
 #[derive(Debug, Clone, Default)]
 pub struct ServerLocation {
     pub server_root: Option<PathBuf>,
     pub server_exe: Option<PathBuf>,
-    pub python_exe: Option<PathBuf>,
-    pub script_path: Option<PathBuf>,
     pub launcher_script: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ServerBeacon {
+    pub product: Option<String>,
+    pub schema: Option<u32>,
+    pub version: Option<String>,
     pub server_root: Option<String>,
-    pub python_exe: Option<String>,
-    pub script_path: Option<String>,
     pub server_exe: Option<String>,
     pub port: Option<u16>,
     pub managed: Option<bool>,
+}
+
+impl ServerBeacon {
+    /// Rejects legacy v1 beacons (e.g. pointing to `hifiserver.exe` or missing `schema >= 2`)
+    /// so upgrading Melos never launches an older or Hifisampler daemon.
+    pub fn is_valid_melos_v2(&self) -> bool {
+        if self.schema.unwrap_or(0) < 2 {
+            return false;
+        }
+        if let Some(ref prod) = self.product {
+            if !prod.eq_ignore_ascii_case("melos") {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        if let Some(ref s_exe) = self.server_exe {
+            let fname = Path::new(s_exe)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if !fname.eq_ignore_ascii_case(server_bin_name()) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Resolve the current user's home directory across Windows and POSIX.
@@ -63,20 +91,21 @@ pub fn read_beacon() -> Option<ServerBeacon> {
 
 pub fn read_beacon_from_path(path: &Path) -> Option<ServerBeacon> {
     let content = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<ServerBeacon>(&content).ok()
+    let parsed = serde_json::from_str::<ServerBeacon>(&content).ok()?;
+    parsed.is_valid_melos_v2().then_some(parsed)
 }
 
 /// Resolve target HTTP port with priority:
-/// 1. `MELOS_PORT` / `HIFISAMPLER_PORT` environment variable
-/// 2. `~/.melos/server.json` `"port"`
-/// 3. Optional `"port"` in `config.yaml` (in `MELOS_HOME` / `HIFISAMPLER_HOME` / exe dir / cwd)
+/// 1. `MELOS_PORT` environment variable (never `HIFISAMPLER_PORT`)
+/// 2. `~/.melos/server.json` (schema v2) `"port"`
+/// 3. Optional `"port"` in `melos-server.yaml` (never `config.yaml`)
 /// 4. Default `8574`
 pub fn resolve_target_port() -> u16 {
     let beacon = read_beacon();
     let config_port = find_port_in_nearby_config();
-    let env_port = ["MELOS_PORT", "HIFISAMPLER_PORT"]
-        .into_iter()
-        .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()));
+    let env_port = std::env::var("MELOS_PORT")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
     resolve_target_port_with(
         env_port.as_deref(),
         beacon.as_ref().and_then(|b| b.port),
@@ -111,11 +140,9 @@ pub fn resolve_target_port_with(
 
 fn find_port_in_nearby_config() -> Option<u16> {
     let mut dirs = Vec::new();
-    for env_key in ["MELOS_HOME", "HIFISAMPLER_HOME"] {
-        if let Ok(home) = std::env::var(env_key) {
-            if !home.trim().is_empty() {
-                dirs.push(PathBuf::from(home.trim()));
-            }
+    if let Ok(home) = std::env::var("MELOS_HOME") {
+        if !home.trim().is_empty() {
+            dirs.push(PathBuf::from(home.trim()));
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -123,15 +150,21 @@ fn find_port_in_nearby_config() -> Option<u16> {
             dirs.push(parent.to_path_buf());
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd);
+    if let Some(b) = read_beacon() {
+        if let Some(sr) = b.server_root {
+            if !sr.trim().is_empty() {
+                dirs.push(PathBuf::from(sr));
+            }
+        }
     }
 
     for dir in dirs {
-        let cfg = dir.join("config.yaml");
-        if cfg.is_file() {
-            if let Some(port) = parse_yaml_port_line(&cfg) {
-                return Some(port);
+        for fname in [MELOS_SERVER_CONFIG_FILE, MELOS_SERVER_DEFAULT_CONFIG_FILE] {
+            let cfg = dir.join(fname);
+            if cfg.is_file() {
+                if let Some(port) = parse_yaml_port_line(&cfg) {
+                    return Some(port);
+                }
             }
         }
     }
@@ -158,19 +191,19 @@ fn parse_yaml_port_line(path: &Path) -> Option<u16> {
     None
 }
 
-fn server_bin_name() -> &'static str {
+pub fn server_bin_name() -> &'static str {
     if cfg!(windows) {
-        "hifiserver.exe"
+        "melos-server.exe"
     } else {
-        "hifiserver"
+        "melos-server"
     }
 }
 
-fn launcher_script_name() -> &'static str {
+pub fn launcher_script_name() -> &'static str {
     if cfg!(windows) {
-        "start.bat"
+        "melos-start.bat"
     } else {
-        "start.sh"
+        "melos-start.sh"
     }
 }
 
@@ -178,13 +211,23 @@ fn is_server_root_dir(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    dir.join("config.yaml").is_file()
-        || dir.join("config.default.yaml").is_file()
-        || dir.join("hifiserver.py").is_file()
+    let bin = server_bin_name();
+    dir.join(MELOS_SERVER_CONFIG_FILE).is_file()
+        || dir.join(MELOS_SERVER_DEFAULT_CONFIG_FILE).is_file()
         || dir.join(launcher_script_name()).is_file()
+        || dir.join(bin).is_file()
         || dir
-            .join("pc_nsf_hifigan_44.1k_hop512_128bin_2025.02")
-            .is_dir()
+            .join("rust")
+            .join("target")
+            .join("release")
+            .join(bin)
+            .is_file()
+        || dir
+            .join("rust")
+            .join("target")
+            .join("debug")
+            .join(bin)
+            .is_file()
 }
 
 fn find_server_exe_in_candidates(
@@ -194,7 +237,7 @@ fn find_server_exe_in_candidates(
 ) -> Option<PathBuf> {
     let bin = server_bin_name();
 
-    if let Ok(env_bin) = std::env::var("HIFISAMPLER_SERVER_EXE") {
+    if let Ok(env_bin) = std::env::var("MELOS_SERVER_EXE") {
         let p = PathBuf::from(env_bin.trim());
         if p.is_file() {
             return Some(p);
@@ -223,7 +266,11 @@ fn find_server_exe_in_candidates(
     if let Some(b) = beacon {
         if let Some(ref s_exe) = b.server_exe {
             let p = PathBuf::from(s_exe);
-            if p.is_file() {
+            if p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(bin))
+            {
                 return Some(p);
             }
         }
@@ -259,57 +306,25 @@ fn probe_server_dir(
         return None;
     }
     let full_dir = canonicalize_clean(dir);
-    let script_path = full_dir.join("hifiserver.py");
     let launcher_path = full_dir.join(launcher_script_name());
-
-    let portable_py = if cfg!(windows) {
-        full_dir.join("env").join("python.exe")
-    } else {
-        full_dir.join("env").join("bin").join("python")
-    };
-    let venv_py = if cfg!(windows) {
-        full_dir.join(".venv").join("Scripts").join("python.exe")
-    } else {
-        full_dir.join(".venv").join("bin").join("python")
-    };
-
-    let mut python_exe = if portable_py.is_file() {
-        Some(portable_py)
-    } else if venv_py.is_file() {
-        Some(venv_py)
-    } else {
-        None
-    };
-
-    if python_exe.is_none() {
-        if let Some(b) = beacon {
-            if let (Some(ref b_root), Some(ref b_py)) = (&b.server_root, &b.python_exe) {
-                let b_py_path = PathBuf::from(b_py);
-                let b_root_canon = canonicalize_clean(Path::new(b_root));
-                if b_py_path.is_file() && b_root_canon == full_dir {
-                    python_exe = Some(b_py_path);
-                }
-            }
-        }
-    }
-
     let server_exe = find_server_exe_in_candidates(exe_dir, Some(&full_dir), beacon);
+    if server_exe.is_none() && !launcher_path.is_file() {
+        return None;
+    }
 
     Some(ServerLocation {
         server_root: Some(full_dir),
         server_exe,
-        python_exe,
-        script_path: script_path.is_file().then_some(script_path),
         launcher_script: launcher_path.is_file().then_some(launcher_path),
     })
 }
 
-/// Resolve the server root directory and executable/script paths using:
-/// 1. `MELOS_HOME` / `HIFISAMPLER_HOME`
+/// Resolve the Melos server root directory and `melos-server` executable using:
+/// 1. `MELOS_HOME` (never `HIFISAMPLER_HOME`)
 /// 2. Symlink target directory of current executable
-/// 3. Executable's own directory (or its ancestors if inside `target/release`)
-/// 4. Global locator beacon `~/.melos/server.json`
-/// 5. Current working directory
+/// 3. Executable's own directory (or ancestors if inside `rust/target/release`)
+/// 4. Global locator beacon `~/.melos/server.json` (schema v2)
+/// 5. Sibling OpenUtau `Resamplers/melos*` / `Wavtools/melos*` directories (never `hifi*`)
 pub fn resolve_server_location() -> ServerLocation {
     let beacon = read_beacon();
     let current_exe = std::env::current_exe().ok();
@@ -317,13 +332,11 @@ pub fn resolve_server_location() -> ServerLocation {
         .as_ref()
         .and_then(|p| p.parent().map(Path::to_path_buf));
 
-    for env_key in ["MELOS_HOME", "HIFISAMPLER_HOME"] {
-        if let Ok(env_home) = std::env::var(env_key) {
-            let p = PathBuf::from(env_home.trim());
-            if !env_home.trim().is_empty() {
-                if let Some(loc) = probe_server_dir(&p, exe_dir.as_deref(), beacon.as_ref()) {
-                    return loc;
-                }
+    if let Ok(env_home) = std::env::var("MELOS_HOME") {
+        let p = PathBuf::from(env_home.trim());
+        if !env_home.trim().is_empty() {
+            if let Some(loc) = probe_server_dir(&p, exe_dir.as_deref(), beacon.as_ref()) {
+                return loc;
             }
         }
     }
@@ -347,24 +360,16 @@ pub fn resolve_server_location() -> ServerLocation {
     if let Some(ref b) = beacon {
         if let Some(ref sr) = b.server_root {
             if !sr.trim().is_empty() {
-                if let Some(mut loc) =
+                if let Some(loc) =
                     probe_server_dir(Path::new(sr), exe_dir.as_deref(), beacon.as_ref())
                 {
-                    if loc.python_exe.is_none() {
-                        if let Some(ref py) = b.python_exe {
-                            let py_path = PathBuf::from(py);
-                            if py_path.is_file() {
-                                loc.python_exe = Some(py_path);
-                            }
-                        }
-                    }
                     return loc;
                 }
             }
         }
     }
 
-    // Walk up ancestors from exe_dir (handles rust/target/release/hifisampler.exe)
+    // Walk up ancestors from exe_dir (handles rust/target/release/melos.exe during development)
     if let Some(ref dir) = exe_dir {
         let mut cursor = dir.parent();
         for _ in 0..4 {
@@ -379,15 +384,7 @@ pub fn resolve_server_location() -> ServerLocation {
         }
     }
 
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(loc) = probe_server_dir(&cwd, exe_dir.as_deref(), beacon.as_ref()) {
-            return loc;
-        }
-    }
-
-    // Sibling OpenUtau plugin layout fallback (e.g. Melos extracted into `OpenUtau/Resamplers/melos`
-    // or versioned `OpenUtau/Resamplers/melos-v0.2.0-win64-dml` while `melos-wavtool` runs from
-    // `OpenUtau/Wavtools/` before `start.bat` was ever run).
+    // Sibling OpenUtau plugin layout fallback: strictly `melos` / `melos*` only (never `hifi*`).
     if let Some(openutau_root) = exe_dir.as_deref().and_then(Path::parent) {
         for rel in [
             Path::new("Resamplers").join("melos"),
@@ -403,39 +400,42 @@ pub fn resolve_server_location() -> ServerLocation {
         for container in ["Resamplers", "Wavtools"] {
             let dir_path = openutau_root.join(container);
             if let Ok(entries) = std::fs::read_dir(&dir_path) {
-                for entry in entries.flatten() {
-                    let sub = entry.path();
-                    if !sub.is_dir() {
-                        continue;
-                    }
-                    let lower = sub
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if lower != "melos" && (lower.starts_with("melos") || lower.starts_with("hifi"))
-                    {
-                        if let Some(loc) =
-                            probe_server_dir(&sub, exe_dir.as_deref(), beacon.as_ref())
-                        {
-                            return loc;
-                        }
+                let mut subdirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .filter(|p| {
+                        let lower = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        lower != "melos" && lower.starts_with("melos")
+                    })
+                    .collect();
+                // Deterministic descending sort prefers newest versioned folder (e.g. melos-v0.2.2 > melos-v0.2.1).
+                subdirs.sort();
+                subdirs.reverse();
+                for sub in subdirs {
+                    if let Some(loc) = probe_server_dir(&sub, exe_dir.as_deref(), beacon.as_ref()) {
+                        return loc;
                     }
                 }
             }
         }
     }
 
-    // Fallback: if only server_exe exists next to client exe, still allow launching
     if let Some(server_exe) =
         find_server_exe_in_candidates(exe_dir.as_deref(), None, beacon.as_ref())
     {
-        let fallback_root = exe_dir.clone().or_else(|| std::env::current_dir().ok());
+        let fallback_root = server_exe
+            .parent()
+            .map(Path::to_path_buf)
+            .or(exe_dir)
+            .or_else(|| std::env::current_dir().ok());
         return ServerLocation {
             server_root: fallback_root,
             server_exe: Some(server_exe),
-            python_exe: None,
-            script_path: None,
             launcher_script: None,
         };
     }
@@ -448,17 +448,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn port_resolution_priority() {
+    fn port_resolution_precedence() {
         assert_eq!(
-            resolve_target_port_with(Some("9100"), Some(8600), Some(8700)),
-            9100
+            resolve_target_port_with(Some("9001"), Some(8888), Some(7777)),
+            9001
         );
-        assert_eq!(resolve_target_port_with(None, Some(8600), Some(8700)), 8600);
+        assert_eq!(resolve_target_port_with(None, Some(8888), Some(7777)), 8888);
+        assert_eq!(resolve_target_port_with(None, None, Some(7777)), 7777);
+        assert_eq!(resolve_target_port_with(None, None, None), DEFAULT_PORT);
         assert_eq!(
-            resolve_target_port_with(Some("invalid"), Some(8600), Some(8700)),
-            8600
+            resolve_target_port_with(Some("invalid"), None, None),
+            DEFAULT_PORT
         );
-        assert_eq!(resolve_target_port_with(None, None, Some(8700)), 8700);
-        assert_eq!(resolve_target_port_with(None, None, None), 8574);
+    }
+
+    #[test]
+    fn legacy_v1_or_hifiserver_beacon_is_rejected() {
+        let v1 = ServerBeacon {
+            product: None,
+            schema: None,
+            version: None,
+            server_root: Some("/tmp/melos".into()),
+            server_exe: Some("/tmp/melos/hifiserver".into()),
+            port: Some(8574),
+            managed: Some(true),
+        };
+        assert!(!v1.is_valid_melos_v2());
+
+        let v2 = ServerBeacon {
+            product: Some("melos".into()),
+            schema: Some(2),
+            version: Some("0.2.2".into()),
+            server_root: Some("/tmp/melos".into()),
+            server_exe: Some(format!("/tmp/melos/{}", server_bin_name())),
+            port: Some(8574),
+            managed: Some(true),
+        };
+        assert!(v2.is_valid_melos_v2());
     }
 }
