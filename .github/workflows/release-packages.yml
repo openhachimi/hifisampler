@@ -138,25 +138,23 @@ jobs:
             if ! gh release download "$NEURAL_TAG" -p "melos-neural-weights-*.zip" -O neural_bundle.zip --clobber 2>/dev/null; then
               gh release download "$NEURAL_TAG" -p "melos-*-win64-dml.zip" -O neural_bundle.zip --clobber
             fi
-            "$PY" - <<'PY'
-            import pathlib, shutil, zipfile
-            dst = pathlib.Path(".")
-            with zipfile.ZipFile("neural_bundle.zip") as zf:
-                for m in zf.infolist():
-                    if m.is_dir():
-                        continue
-                    name = m.filename.replace("\\", "/")
-                    if name.startswith("melos/neural/"):
-                        rel = name[len("melos/"):]
-                    elif name.startswith("neural/"):
-                        rel = name
-                    else:
-                        continue
-                    out = dst / rel
-                    out.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(m) as src, out.open("wb") as f:
-                        shutil.copyfileobj(src, f)
-            PY
+            "$PY" -c 'import pathlib, shutil, zipfile
+dst = pathlib.Path(".")
+with zipfile.ZipFile("neural_bundle.zip") as zf:
+    for m in zf.infolist():
+        if m.is_dir():
+            continue
+        name = m.filename.replace("\\", "/")
+        if name.startswith("melos/neural/"):
+            rel = name[len("melos/"):]
+        elif name.startswith("neural/"):
+            rel = name
+        else:
+            continue
+        out = dst / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(m) as src, out.open("wb") as f:
+            shutil.copyfileobj(src, f)'
             rm -f neural_bundle.zip
           fi
           ls -lh neural/
