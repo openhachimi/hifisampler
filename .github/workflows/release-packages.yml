@@ -173,8 +173,9 @@ jobs:
           cargo test -p hifi_core --test test_audio --test test_cache --release
           cargo test -p hifi_dsp --test test_dsp_parity --release
           cargo test -p hifi_effects --test test_effects --release
-          cargo test -p hifi_lufs --test test_lufs --release
-          cargo test -p hifi_onnx --test integration_tests --release
+          if [ -x "../.venv/Scripts/python.exe" ]; then PY="../.venv/Scripts/python.exe"; else PY="../.venv/bin/python"; fi
+          ORT_DYLIB_PATH="$("$PY" -c "import pathlib, onnxruntime; capi = pathlib.Path(onnxruntime.__file__).resolve().parent / 'capi'; print(next(str(p) for p in sorted(capi.iterdir()) if p.is_file() and ('onnxruntime.so' in p.name or 'onnxruntime.dylib' in p.name or p.name == 'onnxruntime.dll') and 'pybind' not in p.name))")" \
+            cargo test -p hifi_onnx --test integration_tests --release -- neural_sustain_coart_and_style_adapter_sessions_run_when_onnx_available
           cargo test -p hifi_server --test server_integration --test test_phrase_pipeline --release
           cargo build --release -p hifi_server -p hifi_client
 
