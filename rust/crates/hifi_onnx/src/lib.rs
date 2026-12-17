@@ -13,6 +13,7 @@ pub mod error;
 pub(crate) mod ffi;
 pub mod hnsep;
 pub mod loader;
+pub mod neural;
 pub mod runtime;
 pub mod session;
 pub mod vocoder;
@@ -23,6 +24,11 @@ pub use device::{
 pub use error::OnnxError;
 pub use hnsep::{resolve_hnsep_path, HnsepConfig, HnsepSession, DEFAULT_HNSEP_ONNX_PATHS};
 pub use loader::{resolve_ort_library_candidates, resolve_ort_library_path};
+pub use neural::{
+    apply_physiological_sustain_vitality, PitchFormantSession, StyleAdapterOutput,
+    StyleAdapterSession, SustainCoartSession, DEFAULT_PITCH_FORMANT_ONNX_PATHS,
+    DEFAULT_STYLE_ADAPTER_ONNX_PATHS, DEFAULT_SUSTAIN_COART_ONNX_PATHS,
+};
 pub use runtime::OrtRuntime;
 pub use session::{OrtSession, TensorMeta, TensorOutput};
 pub use vocoder::{resolve_vocoder_path, VocoderSession, DEFAULT_VOCODER_ONNX_PATH};

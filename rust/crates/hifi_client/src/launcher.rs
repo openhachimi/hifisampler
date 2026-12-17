@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 const MANAGED_IDLE_TIMEOUT_SECS: u64 = 600;
 const STARTUP_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-const SERVER_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
+const SERVER_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastPathOutcome {

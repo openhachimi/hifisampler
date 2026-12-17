@@ -15,8 +15,8 @@ pub mod vocal_fry;
 
 pub use akima::Akima1DInterpolator;
 pub use growl::{
-    apply_hg_growl, apply_hg_growl_curve, growl, growl_with_params, DEFAULT_GROWL_CUTOFF_HZ,
-    DEFAULT_GROWL_FREQ_HZ,
+    apply_hg_growl, apply_hg_growl_curve, apply_neural_subharmonic_growl, growl, growl_with_params,
+    DEFAULT_GROWL_CUTOFF_HZ, DEFAULT_GROWL_FREQ_HZ,
 };
 pub use modulation::{
     apply_amplitude_modulation, apply_lookahead_peak_limit, apply_scale_inverse,

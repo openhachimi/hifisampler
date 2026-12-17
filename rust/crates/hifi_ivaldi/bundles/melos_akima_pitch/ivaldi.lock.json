@@ -1,0 +1,403 @@
+{
+  "schema": "ivaldi.lock/v1",
+  "spec_id": "melos_akima_pitch",
+  "symbol_name": "melos_akima_pitch_kernel",
+  "target_arch": "x86_64",
+  "clang_version": "clang version 23.1.3 (https://github.com/llvm/llvm-project.git 0d261d1ca552c95a8f007e061c787ac7132fbcbc)",
+  "clang_target_triple": "x86_64-w64-windows-gnu",
+  "spec_sha256": "f3d77fc9b3d7bd3ccce38d7b8beb2d5d0c30ee34a719ed06c7df6a9df3f14d56",
+  "spec_snapshot": {
+    "id": "melos_akima_pitch",
+    "title": "Melos Akima 1D Cubic Spline Construction + Clamped Evaluation + MIDI-to-Hz F0",
+    "symbol_name": "melos_akima_pitch_kernel",
+    "quadrant": "MELOS_SPLINE_F0",
+    "domain_tags": [
+      "dsp",
+      "audio",
+      "pitch",
+      "spline",
+      "simd",
+      "float64"
+    ],
+    "params": [
+      {
+        "name": "x",
+        "kind": "buffer",
+        "dtype": "f64",
+        "direction": "in",
+        "len_expr": "n_knots",
+        "min_val": null,
+        "max_val": null,
+        "role": "grid_inc",
+        "elem_min": null,
+        "elem_max": null,
+        "require_finite": null,
+        "monotonic": null,
+        "min_step": null,
+        "domain_check": null
+      },
+      {
+        "name": "y",
+        "kind": "buffer",
+        "dtype": "f64",
+        "direction": "in",
+        "len_expr": "n_knots",
+        "min_val": null,
+        "max_val": null,
+        "role": "audio",
+        "elem_min": -128.0,
+        "elem_max": 256.0,
+        "require_finite": null,
+        "monotonic": null,
+        "min_step": null,
+        "domain_check": "precondition"
+      },
+      {
+        "name": "n_knots",
+        "kind": "scalar",
+        "dtype": "i32",
+        "direction": "in",
+        "len_expr": null,
+        "min_val": 2,
+        "max_val": 262144,
+        "role": "dim",
+        "elem_min": null,
+        "elem_max": null,
+        "require_finite": null,
+        "monotonic": null,
+        "min_step": null,
+        "domain_check": null
+      },
+      {
+        "name": "xq",
+        "kind": "buffer",
+        "dtype": "f64",
+        "direction": "in",
+        "len_expr": "n_query",
+        "min_val": null,
+        "max_val": null,
+        "role": "grid_inc",
+        "elem_min": null,
+        "elem_max": null,
+        "require_finite": null,
+        "monotonic": null,
+        "min_step": null,
+        "domain_check": null
+      },
+      {
+        "name": "n_query",
+        "kind": "scalar",
+        "dtype": "i32",
+        "direction": "in",
+        "len_expr": null,
+        "min_val": 0,
+        "max_val": 2000000,
+        "role": "length",
+        "elem_min": null,
+        "elem_max": null,
+        "require_finite": null,
+        "monotonic": null,
+        "min_step": null,
+        "domain_check": null
+      },
+      {
+        "name": "out_midi",
+        "kind": "buffer",
+        "dtype": "f64",
+        "direction": "out",
+        "len_expr": "n_query",
+        "min_val": null,
+        "max_val": null,
+        "role": "audio",
+        "elem_min": null,
+        "elem_max": null,
+        "require_finite": null,
+        "monotonic": null,
+        "min_step": null,
+        "domain_check": null
+      },
+      {
+        "name": "out_f0_hz",
+        "kind": "buffer",
+        "dtype": "f32",
+        "direction": "out",
+        "len_expr": "n_query",
+        "min_val": null,
+        "max_val": null,
+        "role": "audio",
+        "elem_min": null,
+        "elem_max": null,
+        "require_finite": null,
+        "monotonic": null,
+        "min_step": null,
+        "domain_check": null
+      }
+    ],
+    "oracle_file": "melos_oracles.py",
+    "oracle_func": "melos_akima_pitch_oracle",
+    "semantics_doc": "Given knot coordinates `x[0..n_knots-1]` (`double`), knot MIDI pitch values `y[0..n_knots-1]` (`double`), and query points `xq[0..n_query-1]` (`double`), first validate: all elements of `x`, `y`, and `xq` are `isfinite`, and `x` is strictly increasing (`x[i] > x[i - 1]` for all `1 <= i < n_knots`); return `-1` DEOPT on any violation! If `n_query == 0`, return `0`. Construct Hiroshi Akima's (1970) local-slope cubic Hermite spline matching `scipy.interpolate.Akima1DInterpolator`: - If `n_knots == 2`: `mk = (y[1] - y[0]) / (x[1] - x[0])`, `t[0] = t[1] = mk`. - Else (`n_knots >= 3`): compute `m[i + 2] = (y[i + 1] - y[i]) / (x[i + 1] - x[i])` for `i in 0..n_knots-2`, extrapolate `m[1] = 2*m[2] - m[3]`, `m[0] = 2*m[1] - m[2]`, `m[n_knots + 1] = 2*m[n_knots] - m[n_knots - 1]`, `m[n_knots + 2] = 2*m[n_knots + 1] - m[n_knots]`. Initialize default `t[i] = 0.5 * (m[i + 3] + m[i])`, `dm[j] = fabs(m[j + 1] - m[j])` for `j in 0..n_knots+1`, `f12[i] = dm[i + 2] + dm[i]`, `mmax = max_{i} f12[i]`, `cutoff = 1e-9 * mmax`. For each `i` where `f12[i] > cutoff`, set `t[i] = m[i + 1] + (dm[i] / f12[i]) * (m[i + 2] - m[i + 1])`. Build segment cubic coefficients `[c0, c1, c2, c3]` for `i in 0..n_knots-2`: `dx = x[i + 1] - x[i]; slope = (y[i + 1] - y[i]) / dx; tt = (t[i] + t[i + 1] - 2.0 * slope) / dx; c0 = tt / dx; c1 = (slope - t[i]) / dx - tt; c2 = t[i]; c3 = y[i];`. For each query `q in 0..n_query-1`: clamp `tc` to `[x[0], x[n_knots - 1]]`, find segment `seg` such that `x[seg] <= tc < x[seg + 1]` (with `seg = 0` for `tc <= x[0]` and `seg = n_knots - 2` for `tc >= x[n_knots - 1]`), evaluate `u = tc - x[seg]`, `midi = ((c0 * u + c1) * u + c2) * u + c3`, store `out_midi[q] = midi` (`double`) and `out_f0_hz[q] = (float)(440.0 * exp2((midi - 69.0) / 12.0))` (`float`).\nOPTIMIZATION HINT: Query arrays `xq` in audio time-warping are almost always monotonically non-decreasing, while arbitrary unsorted queries can ALSO occur! Use an O(1)-amortized monotone hint cursor (check if `tc >= x[seg]` and advance linearly a few steps before falling back to binary search) PLUS fast AVX-512 vectorized Horner evaluation and high-accuracy polynomial `exp2` when consecutive queries land in the same or adjacent segments!",
+    "primary_workload": {
+      "n_knots": 512,
+      "n_query": 8192,
+      "_patterns": {
+        "x": "monotonic_inc",
+        "y": "midi_curve",
+        "xq": "monotonic_inc"
+      }
+    },
+    "scale_workload": {
+      "n_knots": 2048,
+      "n_query": 32768,
+      "_patterns": {
+        "x": "monotonic_inc",
+        "y": "midi_curve",
+        "xq": "monotonic_inc"
+      }
+    },
+    "primary_label": "512 knots -> 8,192 clamped Akima + F0 queries",
+    "scale_label": "2,048 knots -> 32,768 clamped Akima + F0 queries",
+    "scale_ratio_name": "4xQuery/1xQuery",
+    "throughput_unit": "MQueries/s",
+    "throughput_work_expr": "n_query / 1e6",
+    "verification": {
+      "mode": "float_tol",
+      "all_finite": true,
+      "max_abs_err": 0.0001,
+      "max_rel_err": 1e-06,
+      "max_rmse": 1e-05,
+      "min_pearson_corr": 0.99999999
+    },
+    "compile_profile": {
+      "math_mode": "fma_fast",
+      "extra_flags": [],
+      "target_isa": "auto"
+    },
+    "domain_constraints": [],
+    "seed_cases": [
+      {
+        "id": "two_knots_linear",
+        "description": "n_knots=2 linear fallback + out-of-range clamped queries",
+        "n_knots": 2,
+        "n_query": 9,
+        "x": [
+          1.0,
+          5.0
+        ],
+        "y": [
+          60.0,
+          72.0
+        ],
+        "xq": [
+          -2.0,
+          1.0,
+          1.5,
+          2.0,
+          3.0,
+          4.5,
+          5.0,
+          8.0,
+          2.5
+        ]
+      },
+      {
+        "id": "unsorted_queries",
+        "description": "Arbitrary unsorted/reverse query coordinates",
+        "n_knots": 8,
+        "n_query": 17,
+        "x": [
+          0.0,
+          1.0,
+          2.5,
+          3.0,
+          5.0,
+          5.5,
+          8.0,
+          10.0
+        ],
+        "y": [
+          60.0,
+          62.0,
+          62.0,
+          67.0,
+          69.0,
+          65.0,
+          64.0,
+          72.0
+        ],
+        "xq": [
+          9.5,
+          0.2,
+          5.2,
+          -1.0,
+          12.0,
+          3.0,
+          2.5,
+          0.0,
+          10.0,
+          4.1,
+          1.1,
+          7.9,
+          5.0,
+          2.9,
+          6.3,
+          0.01,
+          9.99
+        ]
+      },
+      {
+        "id": "flat_plateau_zero_mmax",
+        "description": "Constant y plateau (mmax == 0) must not divide by zero",
+        "n_knots": 6,
+        "n_query": 15,
+        "x": [
+          0.0,
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0
+        ],
+        "y": [
+          69.0,
+          69.0,
+          69.0,
+          69.0,
+          69.0,
+          69.0
+        ]
+      },
+      {
+        "id": "dup_knots_deopt",
+        "description": "Non-increasing x knots must return -1 DEOPT",
+        "n_knots": 4,
+        "n_query": 4,
+        "x": [
+          0.0,
+          1.0,
+          1.0,
+          2.0
+        ],
+        "y": [
+          60.0,
+          61.0,
+          62.0,
+          63.0
+        ],
+        "xq": [
+          0.5,
+          1.0,
+          1.5,
+          2.0
+        ]
+      }
+    ]
+  },
+  "archive_file": "libmelos_akima_pitch_kernel.a",
+  "archive_sha256": "79a274b47dc80c1d8d65ecb49dc7394b94c678d32c0c20c62ece0e8dbb44093a",
+  "header_file": "melos_akima_pitch_kernel.h",
+  "rust_ffi_file": "melos_akima_pitch_kernel_ffi.rs",
+  "dispatch_source": "sources/melos_akima_pitch_kernel_dispatch.c",
+  "tiers": [
+    {
+      "tier": "generic",
+      "level": 1,
+      "c_ident": "generic",
+      "origin_candidate_id": "portable_multi_isa",
+      "source_relpath": "sources/melos_akima_pitch_kernel_generic.c",
+      "source_sha256": "f9efcbd1abe32a5f64bc4f57c913a89f9cc0f65183f69ab90675b89299bd3b10",
+      "clang_flags": [
+        "-O3",
+        "-fno-ident",
+        "-ffile-prefix-map=.=.",
+        "-mno-incremental-linker-compatible",
+        "-march=x86-64",
+        "-mno-sse3",
+        "-mno-ssse3",
+        "-mno-sse4.1",
+        "-mno-sse4.2",
+        "-mno-avx",
+        "-mno-avx2",
+        "-mno-avx512f",
+        "-mno-fma",
+        "-mno-bmi",
+        "-mno-bmi2",
+        "-mno-f16c",
+        "-mno-lzcnt",
+        "-mno-popcnt",
+        "-ffp-contract=fast",
+        "-fno-math-errno"
+      ],
+      "object_sha256": "00edf1584b9ef237dc9e0d8f465da4f942cd0eb263037b394f015e7e3e262c6f",
+      "asm_total_insns": 732,
+      "asm_xmm_insns": 316,
+      "asm_ymm_insns": 0,
+      "asm_zmm_insns": 0,
+      "asm_branch_insns": 102
+    },
+    {
+      "tier": "x86-64-v3",
+      "level": 3,
+      "c_ident": "x86_64_v3",
+      "origin_candidate_id": "portable_multi_isa",
+      "source_relpath": "sources/melos_akima_pitch_kernel_x86_64_v3.c",
+      "source_sha256": "f9efcbd1abe32a5f64bc4f57c913a89f9cc0f65183f69ab90675b89299bd3b10",
+      "clang_flags": [
+        "-O3",
+        "-fno-ident",
+        "-ffile-prefix-map=.=.",
+        "-mno-incremental-linker-compatible",
+        "-march=x86-64-v3",
+        "-mno-avx512f",
+        "-mno-avx512vl",
+        "-mno-avx512bw",
+        "-mno-avx512dq",
+        "-mno-avx512cd",
+        "-mfma",
+        "-ffp-contract=fast",
+        "-fno-math-errno"
+      ],
+      "object_sha256": "279265a165cb9359c4b00ff7755fba4552e4b47f873c9aaa456116c95a3f256b",
+      "asm_total_insns": 2051,
+      "asm_xmm_insns": 529,
+      "asm_ymm_insns": 494,
+      "asm_zmm_insns": 0,
+      "asm_branch_insns": 317
+    },
+    {
+      "tier": "x86-64-v4",
+      "level": 4,
+      "c_ident": "x86_64_v4",
+      "origin_candidate_id": "portable_multi_isa",
+      "source_relpath": "sources/melos_akima_pitch_kernel_x86_64_v4.c",
+      "source_sha256": "f9efcbd1abe32a5f64bc4f57c913a89f9cc0f65183f69ab90675b89299bd3b10",
+      "clang_flags": [
+        "-O3",
+        "-fno-ident",
+        "-ffile-prefix-map=.=.",
+        "-mno-incremental-linker-compatible",
+        "-march=x86-64-v4",
+        "-mno-avx512vbmi",
+        "-mno-avx512vbmi2",
+        "-mno-avx512vnni",
+        "-mno-avx512bitalg",
+        "-mno-avx512vpopcntdq",
+        "-mno-avx512vp2intersect",
+        "-mno-gfni",
+        "-mno-vaes",
+        "-mno-vpclmulqdq",
+        "-mfma",
+        "-ffp-contract=fast",
+        "-fno-math-errno"
+      ],
+      "object_sha256": "593ca2b58a9c551ef7f1ce844ba193aa343d8d9e296d156fbd5ed03219cde33a",
+      "asm_total_insns": 1983,
+      "asm_xmm_insns": 431,
+      "asm_ymm_insns": 171,
+      "asm_zmm_insns": 233,
+      "asm_branch_insns": 291
+    }
+  ],
+  "zone1_cases_file": "zone1_cases.json",
+  "zone1_cases_sha256": "4f85e780159fca5d8468d7098f0e1ae8e75a5fb7c17d38586781e41620086954",
+  "zone1_case_count": 41
+}

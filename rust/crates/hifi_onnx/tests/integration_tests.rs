@@ -5,7 +5,7 @@ use std::thread;
 use hifi_onnx::{
     resolve_hnsep_path, resolve_ort_library_candidates, resolve_ort_library_path,
     resolve_vocoder_path, DevicePreference, ExecutionProvider, HnsepSession, OrtRuntime,
-    SessionConfig, VocoderSession,
+    PitchFormantSession, SessionConfig, StyleAdapterSession, SustainCoartSession, VocoderSession,
 };
 use ndarray::{Array2, Array3, Array4};
 
@@ -327,5 +327,290 @@ fn concurrent_gpu_or_cpu_sessions_are_thread_safe() {
     }
     for handle in handles {
         handle.join().expect("worker thread must not panic");
+    }
+}
+
+#[test]
+fn neural_sustain_coart_and_style_adapter_sessions_run_when_onnx_available() {
+    let custom_dir = std::env::var_os("MELOS_TEST_NEURAL_ONNX_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_root().join("neural"));
+    let s1_path = custom_dir.join("melos-sustain-coart.onnx");
+    let s3_path = custom_dir.join("melos-style-adapter.onnx");
+    if !s1_path.is_file() || !s3_path.is_file() {
+        return;
+    }
+
+    let s1 = SustainCoartSession::load(&s1_path, DevicePreference::Auto)
+        .expect("SustainCoartSession load must succeed");
+    s1.warmup()
+        .expect("SustainCoartSession warmup must succeed");
+
+    let mel = Array2::<f32>::from_elem((128, 64), -5.5);
+    let f0 = vec![261.63_f32; 64];
+    let zero_edit = vec![0.0_f32; 64];
+    let anchor = vec![1.0_f32; 64];
+    // Zero edit_mask short-circuits bit-exactly
+    let untouched = s1.refine(mel.view(), &f0, &zero_edit, &anchor).unwrap();
+    assert_eq!(untouched, mel);
+
+    let mut edit = vec![0.0_f32; 64];
+    edit[24..].fill(1.0);
+    let refined = s1.refine(mel.view(), &f0, &edit, &anchor).unwrap();
+    assert_eq!(refined.dim(), (128, 64));
+    assert!(refined.iter().all(|v| v.is_finite()));
+    // Unedited prefix frames 0..24 remain bit-exact!
+    assert_eq!(
+        refined.slice(ndarray::s![.., ..24]),
+        mel.slice(ndarray::s![.., ..24])
+    );
+
+    let s3 = StyleAdapterSession::load(&s3_path, DevicePreference::Auto)
+        .expect("StyleAdapterSession load must succeed");
+    s3.warmup()
+        .expect("StyleAdapterSession warmup must succeed");
+
+    let zero_ctrl = Array2::<f32>::zeros((5, 64));
+    let out0 = s3.adapt(mel.view(), &f0, zero_ctrl.view()).unwrap();
+    assert_eq!(out0.mel_styled, mel);
+    assert!(out0.growl_sub_ctrl.iter().all(|&v| v == 0.0));
+
+    let mut ctrl = Array2::<f32>::zeros((5, 64));
+    ctrl.row_mut(0).fill(0.75);
+    ctrl.row_mut(4).fill(0.60);
+    let out_active = s3.adapt(mel.view(), &f0, ctrl.view()).unwrap();
+    assert_eq!(out_active.mel_styled.dim(), (128, 64));
+    assert_eq!(out_active.growl_sub_ctrl.dim(), (3, 64));
+    assert!(out_active.mel_styled.iter().all(|v| v.is_finite()));
+    assert!(out_active
+        .growl_sub_ctrl
+        .iter()
+        .all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
+
+    // Verify middle-ear L2 equal-loudness invariance prevents runaway clipping jumps on Ht+75
+    let l2_in: f32 = (4..96).map(|m| (2.0 * mel[[m, 32]]).exp()).sum();
+    let l2_out: f32 = (4..96)
+        .map(|m| (2.0 * out_active.mel_styled[[m, 32]]).exp())
+        .sum();
+    let db_jump = 10.0 * (l2_out / l2_in).log10();
+    assert!(
+        db_jump.abs() < 2.5,
+        "Expected equal-loudness compensated Ht+75 within +/-2.5 dB, got {db_jump:.2} dB"
+    );
+
+    // Regression test for cross-pitch UTAU sustain (source WAV comb at ~165 Hz vs sung F0 at 293.7 Hz):
+    // verifies source-comb F0 alignment keeps inter-harmonic valleys deep instead of creating two-pitch hum!
+    let mut pitched_mel = Array2::<f32>::from_elem((128, 96), -6.0);
+    // Inject synthetic 165 Hz harmonic comb (peaks around bins 4, 10, 15, 21, 25...)
+    for &pk_bin in &[4usize, 10, 15, 21, 25, 30, 34, 38] {
+        pitched_mel.row_mut(pk_bin).fill(-0.8);
+    }
+    let sung_f0 = vec![293.66_f32; 96];
+    let mut sus_edit = vec![0.0_f32; 96];
+    sus_edit[24..].fill(1.0);
+    let mut sus_anc = vec![0.0_f32; 96];
+    sus_anc[..24].fill(1.0);
+    let sus_out = s1
+        .refine(pitched_mel.view(), &sung_f0, &sus_edit, &sus_anc)
+        .unwrap();
+    // Peak at bin 10 (~350 Hz, 2*165 Hz) must stay significantly above valley at bin 7 (~266 Hz, 1.5*165 Hz)
+    let pk10: f32 = sus_out.slice(ndarray::s![10, 40..85]).mean().unwrap();
+    let val7: f32 = sus_out.slice(ndarray::s![7, 40..85]).mean().unwrap();
+    assert!(
+        pk10 - val7 > 2.0,
+        "Expected source-comb harmonic contrast > 2.0 nats without cross-pitch hum, got pk10={pk10:.2}, val7={val7:.2}"
+    );
+
+    // Regression test for >2048-frame (27.9s = 2400 frames) cross-chunk anchor splicing,
+    // seam continuity across `core_start = 1664`, & bit-exact prefix
+    let long_mel = Array2::<f32>::from_elem((128, 2400), -5.2);
+    let long_f0 = vec![293.66_f32; 2400];
+    let mut long_edit = vec![0.0_f32; 2400];
+    long_edit[24..2380].fill(1.0);
+    let mut long_anc = vec![0.0_f32; 2400];
+    long_anc[4..24].fill(1.0);
+    let long_out = s1
+        .refine(long_mel.view(), &long_f0, &long_edit, &long_anc)
+        .unwrap();
+    assert_eq!(long_out.dim(), (128, 2400));
+    assert!(long_out.iter().all(|v| v.is_finite()));
+    assert_eq!(
+        long_out.slice(ndarray::s![.., ..24]),
+        long_mel.slice(ndarray::s![.., ..24])
+    );
+    let pre_seam_mean: f32 = long_out
+        .slice(ndarray::s![4..88, 1600..1660])
+        .mean()
+        .unwrap();
+    let seam_mean: f32 = long_out
+        .slice(ndarray::s![4..88, 1660..1720])
+        .mean()
+        .unwrap();
+    assert!(
+        (pre_seam_mean - seam_mean).abs() < 0.15,
+        "Expected smooth cross-chunk seam at 1664 (<0.15 nats), got pre={pre_seam_mean:.3}, seam={seam_mean:.3}"
+    );
+
+    // Also verify >2048-frame (2400-frame) StyleAdapter chunking & seam continuity
+    let mut long_ctrl = Array2::<f32>::zeros((5, 2400));
+    long_ctrl.row_mut(0).fill(0.65);
+    long_ctrl.row_mut(4).fill(0.55);
+    let long_styled = s3
+        .adapt(long_out.view(), &long_f0, long_ctrl.view())
+        .unwrap();
+    assert_eq!(long_styled.mel_styled.dim(), (128, 2400));
+    assert_eq!(long_styled.growl_sub_ctrl.dim(), (3, 2400));
+    assert!(long_styled.mel_styled.iter().all(|v| v.is_finite()));
+    assert!(long_styled
+        .growl_sub_ctrl
+        .iter()
+        .all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
+
+    // Regression test for physiological 1/f micro-wander: deterministic, active on straight sustain,
+    // bit-exact on edit_mask==0, and strictly zero-mean in cents (< 1e-4 cents drift)
+    let mut vit_mel1 = long_out.clone();
+    let mut vit_f0_1 = long_f0.clone();
+    hifi_onnx::apply_physiological_sustain_vitality(&mut vit_mel1, &mut vit_f0_1, &long_edit);
+    let mut vit_mel2 = long_out.clone();
+    let mut vit_f0_2 = long_f0.clone();
+    hifi_onnx::apply_physiological_sustain_vitality(&mut vit_mel2, &mut vit_f0_2, &long_edit);
+    assert_eq!(
+        vit_f0_1, vit_f0_2,
+        "physiological drift must be 100% deterministic"
+    );
+    assert_eq!(vit_mel1, vit_mel2);
+    assert_eq!(&vit_f0_1[..24], &long_f0[..24]);
+
+    // Verify broadband L2 loudness stability across the entire 27.9s (2400-frame) sustained note
+    let sec_loud_db = |start_f: usize, end_f: usize| -> f32 {
+        let mut p_sum = 0.0_f64;
+        let mut n = 0.0_f64;
+        for t in start_f..end_f {
+            for m in 4..96 {
+                p_sum += (2.0 * vit_mel1[[m, t]] as f64).exp();
+            }
+            n += 1.0;
+        }
+        (10.0 * (p_sum / n.max(1.0)).log10()) as f32
+    };
+    let anc_db = sec_loud_db(4, 24);
+    for blk in 1..25 {
+        let s_f = blk * 86;
+        let e_f = (s_f + 86).min(2360);
+        let blk_db = sec_loud_db(s_f, e_f);
+        assert!(
+            (blk_db - anc_db).abs() < 0.35,
+            "Expected rock-steady broadband sustain loudness within +/-0.35 dB of anchor ({anc_db:.2} dB), got {blk_db:.2} dB at frames {s_f}..{e_f}"
+        );
+    }
+
+    let cents_devs: Vec<f64> = (24..2380)
+        .map(|t| 1200.0 * ((vit_f0_1[t] as f64) / (long_f0[t] as f64)).log2())
+        .collect();
+    let mean_cents: f64 = cents_devs.iter().sum::<f64>() / (cents_devs.len() as f64);
+    let rms_cents: f64 =
+        (cents_devs.iter().map(|c| c * c).sum::<f64>() / (cents_devs.len() as f64)).sqrt();
+    assert!(
+        mean_cents.abs() < 1e-3,
+        "Expected strictly zero-mean pitch drift (<0.001 cents), got {mean_cents:.6} cents"
+    );
+    assert!(
+        (2.0..7.0).contains(&rms_cents),
+        "Expected physiological straight-tone micro-drift RMS in 2..7 cents, got {rms_cents:.2} cents"
+    );
+
+    // Optional Scheme-2 PitchFormantSession verification when melos-pitch-formant.onnx is present
+    let s2_path = custom_dir.join("melos-pitch-formant.onnx");
+    if s2_path.is_file() {
+        let s2 = PitchFormantSession::load(&s2_path, DevicePreference::Auto)
+            .expect("PitchFormantSession load must succeed");
+        s2.warmup()
+            .expect("PitchFormantSession warmup must succeed");
+
+        // 1. Zero-control & same-pitch short-circuit is bit-exact
+        let zero_g = vec![0.0_f32; 64];
+        let pf0 = s2.transform(mel.view(), &f0, &zero_g).unwrap();
+        assert_eq!(pf0, mel);
+
+        // 2. Active g+40 keeps unvoiced prefix bit-exact and preserves L2 equal loudness within +/- 1.5 dB
+        let mut f0_uv = vec![261.63_f32; 64];
+        f0_uv[..16].fill(0.0);
+        let g_pos = vec![0.40_f32; 64];
+        let pf_g = s2.transform(mel.view(), &f0_uv, &g_pos).unwrap();
+        assert_eq!(pf_g.dim(), (128, 64));
+        assert!(pf_g.iter().all(|v| v.is_finite()));
+        assert_eq!(
+            pf_g.slice(ndarray::s![.., ..16]),
+            mel.slice(ndarray::s![.., ..16]),
+            "Unvoiced sibilant/consonant frames must remain bit-exact under g+40"
+        );
+        let l2_in_pf: f32 = (4..96).map(|m| (2.0 * mel[[m, 32]]).exp()).sum();
+        let l2_out_pf: f32 = (4..96).map(|m| (2.0 * pf_g[[m, 32]]).exp()).sum();
+        let pf_db = 10.0 * (l2_out_pf / l2_in_pf).log10();
+        assert!(
+            pf_db.abs() < 1.5,
+            "Expected PitchFormant g+40 equal-loudness within +/-1.5 dB, got {pf_db:.2} dB"
+        );
+
+        // 3. Verify clear directional nonlinear formant shift (g+40 lowers F2, g-40 raises F2)
+        //    while keeping high-band sibilant energy (>5.5 kHz, bins 96..124) tightly protected!
+        let mut vowel_mel = Array2::<f32>::from_elem((128, 64), -10.0);
+        for m in 0..128 {
+            let f1 = 6.0 * (-0.5 * ((m as f32 - 20.0) / 3.5).powi(2)).exp();
+            let f2 = 5.5 * (-0.5 * ((m as f32 - 48.0) / 4.5).powi(2)).exp();
+            let sib = 2.0 * (-0.5 * ((m as f32 - 108.0) / 4.0).powi(2)).exp();
+            vowel_mel.row_mut(m).fill(-10.0 + f1 + f2 + sib);
+        }
+        let g_neg = vec![-0.40_f32; 64];
+        let pf_v_pos = s2.transform(vowel_mel.view(), &f0, &g_pos).unwrap();
+        let pf_v_neg = s2.transform(vowel_mel.view(), &f0, &g_neg).unwrap();
+        let f2_peak = |arr: &Array2<f32>| -> usize {
+            (32..68)
+                .max_by(|&a, &b| arr[[a, 32]].total_cmp(&arr[[b, 32]]))
+                .unwrap()
+        };
+        let p_pos = f2_peak(&pf_v_pos);
+        let p_neg = f2_peak(&pf_v_neg);
+        assert!(
+            p_pos < 48 && p_neg > 48,
+            "Expected g+40 to shift F2 down (<48) and g-40 up (>48), got g+40={p_pos}, g-40={p_neg}"
+        );
+
+        // 4. Short-window (3 frames) edge-padding safety across all 3 sessions & all-unvoiced short-circuit
+        let tiny_mel = Array2::<f32>::from_elem((128, 3), -6.0);
+        let tiny_f0 = vec![261.63_f32; 3];
+        let tiny_edit = vec![1.0_f32; 3];
+        let tiny_anc = vec![1.0_f32; 3];
+        let tiny_g = vec![0.35_f32; 3];
+        let mut tiny_ctrl = Array2::<f32>::zeros((5, 3));
+        tiny_ctrl.row_mut(0).fill(0.5);
+        assert_eq!(
+            s1.refine(tiny_mel.view(), &tiny_f0, &tiny_edit, &tiny_anc)
+                .unwrap()
+                .dim(),
+            (128, 3)
+        );
+        assert_eq!(
+            s2.transform(tiny_mel.view(), &tiny_f0, &tiny_g)
+                .unwrap()
+                .dim(),
+            (128, 3)
+        );
+        assert_eq!(
+            s3.adapt(tiny_mel.view(), &tiny_f0, tiny_ctrl.view())
+                .unwrap()
+                .mel_styled
+                .dim(),
+            (128, 3)
+        );
+
+        let unvoiced_f0 = vec![0.0_f32; 64];
+        assert_eq!(s2.transform(mel.view(), &unvoiced_f0, &g_pos).unwrap(), mel);
+
+        // 5. >2048-frame (2400-frame) PitchFormant chunking runs cleanly
+        let long_g = vec![-0.35_f32; 2400];
+        let pf_long = s2.transform(long_mel.view(), &long_f0, &long_g).unwrap();
+        assert_eq!(pf_long.dim(), (128, 2400));
+        assert!(pf_long.iter().all(|v| v.is_finite()));
     }
 }

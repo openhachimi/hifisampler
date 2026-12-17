@@ -1,0 +1,14 @@
+[package]
+name = "ivaldi-build"
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Zero-LLM, zero-dependency Cargo build.rs driver for compiling and verifying Ivaldi portable multi-ISA lockfile bundles"
+
+[lib]
+name = "ivaldi_build"
+path = "src/lib.rs"
+
+# Intentionally zero external dependencies so downstream workspaces (e.g. Melos)
+# can compile Ivaldi lockfile bundles 100% offline with zero Cargo.lock churn.
+[dependencies]

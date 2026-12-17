@@ -1,0 +1,16 @@
+[package]
+name = "hifi_ivaldi"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Cross-device multi-ISA Ivaldi native DSP kernel bridge for Melos (zero binary assets, offline build.rs compilation)"
+
+[features]
+default = ["kernels"]
+kernels = []
+
+[build-dependencies]
+ivaldi-build = { path = "../ivaldi_build" }
+
+[dependencies]

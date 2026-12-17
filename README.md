@@ -2,7 +2,7 @@
 
 [中文文档](README_zh_cn.md) | [English Document](README.md) | [Python Branch (hifisampler / `main`)](https://github.com/openhachimi/hifisampler/tree/main)
 
-A pure-Rust neural UTAU / OpenUtau singing synthesis engine (`melos` branch) built on [pc-nsf-hifigan](https://github.com/openvpi/vocoders) and HN-SEP, supporting **full-phrase continuous Mel + F0 synthesis directly in the native OpenUtau client**. Runs natively across Windows, Linux, and macOS with support for NVIDIA, AMD, and Intel GPUs as well as CPU.
+A pure-Rust neural UTAU / OpenUtau singing synthesis engine (`melos` branch) built on [pc-nsf-hifigan](https://github.com/openvpi/vocoders), HN-SEP, and **Melos's own custom-trained lightweight neural models**, supporting **full-phrase continuous synthesis directly in the native OpenUtau client**. Runs across Windows, Linux, and macOS with NVIDIA, AMD, Intel GPU and CPU support.
 
 **For Jinriki VOCALOID / OtoMAD use, please check out our [Hachimisampler](https://github.com/openhachimi/hachimisampler).**
 
@@ -10,32 +10,33 @@ A pure-Rust neural UTAU / OpenUtau singing synthesis engine (`melos` branch) bui
 
 ## Why Melos?
 
-Traditional UTAU / OpenUtau resamplers are constrained to per-note synthesis, producing isolated `.wav` clips and handing them to a wavtool for linear waveform crossfading:
-- Running the neural vocoder independently on each note initializes fresh harmonic phases per note, often causing `-2.4` to `-3.2 dB` phase-cancellation dips, comb filtering, or "double-voice" blur across legato VCV transitions;
-- A 20-note phrase invokes the GPU vocoder 20 separate times, paying repeated kernel launch and padding overhead.
+Traditional UTAU / OpenUtau resamplers render every note one by one and then overlap-fade isolated `.wav` files. That makes phrase rendering slow and often leaves seam dips, phase hollowing, or a robotic "looped/organ-like" sound on long holds.
 
-**Melos** is a full-stack Rust rewrite of the inference server and clients, bringing continuous phrase-level Mel synthesis directly to the **native OpenUtau client (`CLASSIC` renderer) and classic UTAU**:
+**Melos** rebuilds the full engine in native Rust and introduces three practical AI acoustic upgrades in **`v0.4.0`** — working right inside the **native OpenUtau client (`CLASSIC` renderer) and classic UTAU**:
 
-| Capability | Classic Single-Note Splicing (`convergence`, etc.) | Melos Phrase Mode (`melos` + `melos-wavtool`) |
+| Singing Experience | Traditional Single-Note Engines | Melos (`melos` + `melos-wavtool`) |
 | :--- | :--- | :--- |
-| **Client Support** | Native OpenUtau / UTAU client | **Native OpenUtau / UTAU client** |
-| **Splicing Domain** | Independent per-note WAVs + waveform crossfade | **Power-normalized continuous Mel + continuous MIDI F0 splicing** |
-| **GPU Vocoder Invocations** | $N$ calls for $N$ notes | **1 call per phrase** (with 8-frame front/tail context padding & exact crop) |
-| **Legato / VCV Transitions** | Independent phase per note; prone to overlap dips | **Continuous NSF harmonic excitation phase & smooth formant morphing** |
-| **Phrase Render Speed** | 1.0x baseline | **~1.5x–2.3x faster wall time** (**2.0x–2.7x** less GPU vocoder time) |
-| **Cache Backfill Safety** | Per-note `.wav` | Automatically backfills real per-note `.wav` caches for seamless `convergence` fallback |
+| **Note Transitions (Legato / VCV)** | Per-note renders faded together; prone to seam dips | **Full-phrase continuous synthesis** for smooth, connected phrasing |
+| **Long Holds (8–15s Sustains)** | Audible loop pumping or flat synthetic buzz | **Natural breath evolution** and steady volume on sustained notes |
+| **Wide Pitch Shifts & `g` (Gender)** | High notes sound thin/chipmunky; low `g` slurs `s/sh` | **Fuller high notes & clear `s/sh` consonants** when shifting `g` |
+| **Vocal Style & Growl** | High tension clips easily; soft falsetto drops in volume | **More human-like tone shaping & growl** with balanced loudness |
+| **Render Speed & Fallback** | 20 notes = 20 separate GPU runs | **1 run per phrase (~1.5x–2.3x faster)** with seamless single-note fallback |
 
-### Architecture Highlights
+### Key Highlights (In Plain Terms)
 
-1. **Pure-Rust Native Stack ([`rust/`](rust/))**:
-   - Zero Python or PyTorch runtime required in production: `melos-server` (~`4.3 MiB`), `melos`, and `melos-wavtool` compile to standalone native binaries with sub-millisecond CLI startup, using strictly isolated `melos-*` file/config/cache naming so `melos` and `hifisampler` can coexist with zero interference.
-   - Native ONNX Runtime GPU/CPU execution (**DirectML** out of the box on Windows with automatic DXGI high-performance discrete-GPU selection for AMD / Intel / NVIDIA GPUs, plus **CUDA**, **CoreML**, and multi-threaded **CPU** fallback).
-   - `MELOSBN1` (`.melos.bin`) binary feature cache (`< 1 ms` load with automatic read-only voicebank user-cache fallback), Step-0 `temp.bat` multi-core prefetching, async fenced stub WAV backfilling, and managed server lifecycle (`--managed`, `--idle-timeout`, automatic server discovery & on-demand launch).
-   - `melos-wavtool` also operates as a **zero-daemon `< 1 ms` standalone wavtool** (voicing-gated zero-drift phase lock, correlation-adaptive crossfade, threshold-transparent soft-clip, `24-bit` / `32-bit Float` export) for any third-party or mixed-engine UTAU/OpenUtau project.
-2. **Expressive Acoustic DSP**:
-   - Physical Glottal Tension (`Ht`), Klatt Vocal Tract Openness (`Ho`), 3.2 kHz Singer's Formant (`Hr`), automatic glottal vocal fry on deep pitch scoops (`auto_vocal_fry`), Growl (`HG`), ITU-R BS.1770-4 loudness normalization (`P`), pitch-slope vibrato amplitude modulation (`A`), and independent HN-SEP breath/voicing control (`Hb` / `Hv`).
-3. **4-Generation Evolution & Real-Model Benchmarks**:
-   - Complete cross-generation latency, throughput, audio equivalence, and phrase continuity benchmarks are documented in [`rust/BENCHMARK_REPORT.md`](rust/BENCHMARK_REPORT.md).
+1. **What Does Melos `v0.4.0` Do Under the Hood? (Custom-Trained Models Instead of Rigid Math Tricks)**:
+   Classic resamplers rely on fixed mathematical rules for time-stretching, pitch-shifting, and EQ, which quickly expose a synthetic or robotic sound on extreme edits. Starting in `v0.4.0`, Melos runs **three compact, self-trained neural networks** (trained by us on real singing recordings and bundled under Apache-2.0) right before the vocoder:
+   - **Natural Long Notes Instead of Mechanical Loops**: Predicts realistic subtle breath evolution and vocal life during 8–15s holds with rock-steady volume, eliminating loop pumping and organ-like buzz.
+   - **Cleaner High Pitches & Clear Consonants with `g`**: Re-shapes pitched harmonics and vocal-tract formants naturally while protecting crisp consonants (`s/sh/ch/t/f`) from getting slurred. Normal notes skip this automatically at zero cost.
+   - **More Expressive Singing Styles & Growl**: Shapes `Ht` (tension), `Ho` (openness), `Hr` (bright ring), and `HG` (growl) the way real singers shift resonance and effort, with balanced loudness to prevent clipping or sudden drops.
+   - All three models work out of the box and can be toggled individually in `melos-server.yaml`.
+2. **Fast Native Engine & Zero Conflict with `hifisampler` ([`rust/`](rust/))**:
+   - No Python or PyTorch installation required. Hardware acceleration works out of the box (DirectML for AMD / Intel / NVIDIA GPUs on Windows, CoreML on macOS, CUDA / CPU on Linux).
+   - Every binary, config, cache, and port uses isolated `melos` naming so it sits safely beside `hifisampler`.
+3. **`melos-wavtool` Also Works Standalone with Any Resampler**:
+   - Even when mixing in other resamplers (`fresamp`, `moresampler`, `TIPS`, `straycat`, `hifisampler`, etc.), `melos-wavtool` stitches transitions quickly with fewer clicks, better overlap alignment, and zero project clutter.
+
+> For architecture internals and detailed benchmarks, see [`rust/BENCHMARK_REPORT.md`](rust/BENCHMARK_REPORT.md).
 
 ---
 
@@ -45,11 +46,11 @@ Traditional UTAU / OpenUtau resamplers are constrained to per-note synthesis, pr
 
 No Rust toolchain, Python installation, or manual dependency/model setup required:
 
-1. Download the Melos All-in-One archive for your platform from [Releases](https://github.com/openhachimi/hifisampler/releases) (under `v0.2.2-melos`):
-   - **Windows x64**: `melos-v0.2.2-win64-dml.zip` (DirectML GPU + CPU ONNX Runtime for AMD / Intel / NVIDIA GPUs + pre-packaged ONNX models)
-   - **macOS Apple Silicon (M-series)**: `melos-v0.2.2-macos-arm64-coreml.tar.gz` (arm64 CoreML / CPU ONNX Runtime + ONNX models)
-   - **macOS Intel**: `melos-v0.2.2-macos-x64-coreml.tar.gz` (x86_64 CoreML / CPU ONNX Runtime + ONNX models)
-   - **Linux x64 / ARM64**: `melos-v0.2.2-linux-x64-aio.tar.gz` / `melos-v0.2.2-linux-arm64-aio.tar.gz` (CPU ONNX Runtime + ONNX models; pure Apache-2.0 `*-bins-only.*` archives without weights/runtime libraries are also provided per platform)
+1. Download the Melos All-in-One archive for your platform from [Releases](https://github.com/openhachimi/hifisampler/releases) (under `v0.4.0-melos`):
+   - **Windows x64**: `melos-v0.4.0-win64-dml.zip` (DirectML GPU + CPU ONNX Runtime for AMD / Intel / NVIDIA GPUs + pre-packaged ONNX models)
+   - **macOS Apple Silicon (M-series)**: `melos-v0.4.0-macos-arm64-coreml.tar.gz` (arm64 CoreML / CPU ONNX Runtime + ONNX models)
+   - **macOS Intel**: `melos-v0.4.0-macos-x64-coreml.tar.gz` (x86_64 CoreML / CPU ONNX Runtime + ONNX models)
+   - **Linux x64 / ARM64**: `melos-v0.4.0-linux-x64-aio.tar.gz` / `melos-v0.4.0-linux-arm64-aio.tar.gz` (CPU ONNX Runtime + ONNX models; pure Apache-2.0 `*-bins-only.*` archives without weights/runtime libraries are also provided per platform)
    - **Versioning Convention**: To clearly distinguish releases in the shared repository, **Melos (`melos` branch) starts at `0.2.0` and uses even minor versions (`0.2.0`, `0.4.0`, `0.6.0`, ...)**, whereas **hifisampler (`main` branch) uses odd minor versions (`0.1.0`, `0.3.0`, `0.5.0`, ...)**. Melos also defaults to isolated port `8574` and beacon `~/.melos/server.json`, allowing safe side-by-side coexistence.
 2. **Initialize registration once on first use**:
    - **Windows**: Double-click `melos-start.bat` once (creates `melos-server.yaml`, registers `~/.melos/server.json`, and warms up `melos-server.exe`).
@@ -68,24 +69,26 @@ No Rust toolchain, Python installation, or manual dependency/model setup require
 
 ## Standalone Universal Wavtool: `melos-wavtool`
 
-`melos-wavtool` is not merely a Melos-only companion — it is designed as a **full-featured, standalone universal UTAU / OpenUtau wavtool** that enhances rendering for any resampler:
+`melos-wavtool` also works as a general-purpose wavtool for **any UTAU / OpenUtau resampler**:
 
-- **Zero-Daemon `< 1 ms` Standalone Streaming**: When a phrase consists purely of third-party resampler notes (or `$direct=True` audio), `melos-wavtool` never starts `melos-server` and performs $O(N)$ in-place RIFF `Seek` stitching directly in-process with zero sidecar clutter in your project output folder.
-- **Seamless Same-Track Mixed-Engine Support**: Freely alternate `melos` notes and external resampler notes within the same phrase (on both Windows `temp.bat` and macOS / Linux `UnixWavtool`) with automatic handover and zero hijack risk.
-- **Voicing-Gated Zero-Drift Phase Lock**: Automatically aligns vowel fundamental phase across overlap zones (`50..1100 Hz`), recovering up to `-20 dB` anti-phase cancellation dips back to `~0 dB` while strictly protecting plosive/fricative consonant attacks and maintaining zero cumulative timeline drift.
-- **Correlation-Adaptive Crossfade**: Smoothly interpolates between linear and equal-power crossfades based on overlap correlation, eliminating `-3 dB` dips on breathy/uncorrelated transitions without causing coherent overshoot.
-- **Threshold-Transparent $C^1$ Soft-Clip & Edge De-Click**: Bit-exact pass-through below `|x| <= 0.95` with smooth $C^1$ limiting above `0.95`, plus automatic `0.5 ms` raised-cosine de-clicking on hard `p2 = 0` / `p3 = 0` or truncated boundaries.
-- **High-Resolution Formats & Broad Input Compatibility**: Decodes `8/16/24/32-bit PCM` and `32/64-bit IEEE Float` input WAVs, and exposes optional environment controls:
+- **Instant Startup & Clean Output Folders**: When rendering notes from other resamplers, it runs in-process without starting `melos-server` and leaves zero extra sidecar files behind.
+- **Mix Multiple Resamplers on One Track**: Alternate freely between `melos` and external resamplers in the same phrase without interference.
+- **Cleaner, More Solid Seams**: Aligns vowel phase across overlaps, balances fade curves to prevent volume dips, softens clipping peaks, and removes hard-cut clicks (`16-bit`, `24-bit`, or `32-bit Float` output).
+
+<details>
+<summary>Optional Environment Variables for Advanced Users (Sensible Defaults Built In)</summary>
 
 | Environment Variable | Default | Description |
 | :--- | :--- | :--- |
-| `MELOS_WAVTOOL_PHASE` | `1` | Voicing-gated zero-drift phase lock (`1` = on, `0` = off) |
-| `MELOS_WAVTOOL_XFD` | `adaptive` | Crossfade law: `adaptive` (correlation-adaptive), `linear`, or `equal_power` |
-| `MELOS_WAVTOOL_SOFTCLIP` | `1` | Threshold-transparent `0.95` $C^1$ soft-clip (`1` = on, `0` = off) |
-| `MELOS_WAVTOOL_DECLICK` | `1` | `0.5 ms` hard-edge de-click (`1` = on, `0` = off) |
+| `MELOS_WAVTOOL_PHASE` | `1` | Vowel phase alignment across overlaps (`1` = on, `0` = off) |
+| `MELOS_WAVTOOL_XFD` | `adaptive` | Crossfade mode: `adaptive`, `linear`, or `equal_power` |
+| `MELOS_WAVTOOL_SOFTCLIP` | `1` | Transparent peak soft-limiter (`1` = on, `0` = off) |
+| `MELOS_WAVTOOL_DECLICK` | `1` | Hard-edge de-click (`1` = on, `0` = off) |
 | `MELOS_WAVTOOL_FORMAT` | `pcm16` | Standalone export format: `pcm16`, `pcm24`, or `float32` |
-| `MELOS_WAVTOOL_DITHER` | `none` | Quantization dither: `none` or `tpdf` (zero-DC unbiased TPDF) |
-| `MELOS_WAVTOOL_STANDALONE` | `0` | Set to `1` to bypass server probing and always run standalone |
+| `MELOS_WAVTOOL_DITHER` | `none` | Dither: `none` or `tpdf` |
+| `MELOS_WAVTOOL_STANDALONE` | `0` | Set to `1` to always run standalone without contacting the server |
+
+</details>
 
 ---
 
@@ -103,7 +106,11 @@ No Rust toolchain, Python installation, or manual dependency/model setup require
    - `hifi_bench` (`/ .exe`): Latency, throughput, audio equivalence, and phrase continuity benchmark suite
 2. Place the ONNX Runtime shared library (`onnxruntime.dll` with DirectML support on Windows, or configure `ORT_DYLIB_PATH`) and model weights in the engine root folder:
    - Vocoder: `pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx` (upstream: [openvpi/vocoders Releases](https://github.com/openvpi/vocoders/releases))
-   - Harmonic-Noise Separator (optional; required only for `Hb` / `Hv` / `Ht` / `Ho` / `Hr`): `hnsep/vr/model.onnx` (upstream weights: [yxlllc/vocal-remover `hnsep_240512`](https://github.com/yxlllc/vocal-remover/releases/tag/hnsep_240512), exportable via `hnsep/convert_hnsep_to_onnx.py`; setting `hnsep_model_path: ""` in `melos-server.yaml` runs the server without HN-SEP)
+   - Harmonic-Noise Separator (optional; required for `Hb` / `Hv` or mechanical `Ht` / `Ho` / `Hr` fallback): `hnsep/vr/model.onnx` (upstream weights: [yxlllc/vocal-remover `hnsep_240512`](https://github.com/yxlllc/vocal-remover/releases/tag/hnsep_240512), exportable via `hnsep/convert_hnsep_to_onnx.py`; setting `hnsep_model_path: ""` in `melos-server.yaml` runs the server without HN-SEP)
+   - Melos `v0.4.0` Neural Models (optional; extract `neural/` from any AIO release archive or train/export with `melos_neural/`; degrades cleanly to analytical/mechanical DSP when omitted):
+     - `neural/melos-sustain-coart.onnx`
+     - `neural/melos-pitch-formant.onnx`
+     - `neural/melos-style-adapter.onnx`
 3. Copy `melos-server.default.yaml` to `melos-server.yaml` (`model_type: "onnx"`), register the server once, and place the client binaries in OpenUtau (`~/.local/share/OpenUtau/Resamplers/` and `Wavtools/` on Linux / macOS alongside [`rust/melos.yaml`](rust/melos.yaml)):
    ```powershell
    .\melos-server.exe --register-only
@@ -115,14 +122,18 @@ No Rust toolchain, Python installation, or manual dependency/model setup require
 
 | Setting | Default | Description |
 | :--- | :--- | :--- |
-| `performance.device` | `"auto"` | Execution provider preference: `"auto"` (DirectML on Windows with DXGI discrete-GPU auto-selection, CUDA on Linux, CoreML on macOS, with automatic CPU fallback), `"dml"`, `"cuda"`, `"coreml"`, or `"cpu"` |
-| `performance.hnsep_device` | `"auto"` | Optional override for HN-SEP device (`"auto"` follows `device`; can be set to `"cpu"` on older integrated GPUs) |
-| `performance.max_workers` | `2` | Worker concurrency (`2`–`4` recommended; HTTP/DSP stages pipeline-overlap with GPU inference) |
-| `performance.idle_timeout` | `0` | Auto-shutdown timer in seconds (`0` = stay resident; `--managed` auto-started servers default to `600`s when `0` to free GPU VRAM) |
-| `processing.wave_norm` | `true` | Enables post-vocoder ITU-R BS.1770-4 (-16 LUFS) loudness normalization used with the `P` flag |
-| `processing.auto_vocal_fry` | `true` | Automatically synthesizes natural glottal vocal fry on deep pitch scoops/releases (yields when `HG` growl is active) |
-| `processing.loop_mode` | `true` | Enables mirrored Mel frame looping on stretched notes (can also be toggled per note via `He` when `false`) |
-| `processing.peak_limit` | `1.0` | Final waveform local lookahead peak limiter ceiling (`0.0`–`1.0`) |
+| `performance.device` | `"auto"` | Hardware device preference: `"auto"` (uses GPU acceleration automatically when available, falling back to CPU), `"dml"`, `"cuda"`, `"coreml"`, or `"cpu"` |
+| `performance.hnsep_device` | `"auto"` | Optional override for breath/voice separator (`"auto"` follows `device`; set `"cpu"` on older integrated GPUs) |
+| `performance.neural_device` | `"auto"` | Optional device override for the three `v0.4.0` AI enhancement models (`"auto"` follows `device`; set `"cpu"` if GPU memory is tight) |
+| `performance.max_workers` | `2` | Parallel worker threads (`2`–`4` recommended) |
+| `performance.idle_timeout` | `0` | Auto-shutdown timer in seconds (`0` = stay running; auto-started servers default to `600`s idle timeout) |
+| `processing.wave_norm` | `true` | Balances note loudness automatically when using the `P` flag |
+| `processing.auto_vocal_fry` | `true` | Adds subtle vocal fry on deep pitch scoops (steps aside when `HG` growl is active) |
+| `processing.loop_mode` | `true` | Classic sustain loop fallback (automatically superseded by AI sustain when `neural_sustain_coart` is on, unless `He` flag is set on a note) |
+| `processing.neural_sustain_coart` | `true` | Enables AI natural breathing sustain & smooth transitions |
+| `processing.neural_pitch_formant` | `true` | Enables AI wide pitch-shift cleanup & consonant-safe `g` voice shaping |
+| `processing.neural_style_adapter` | `true` | Enables AI vocal style (`Ht` / `Ho` / `Hr`) & growl (`HG`) shaping |
+| `processing.peak_limit` | `1.0` | Maximum output waveform peak ceiling (`0.0`–`1.0`) |
 
 ### Telemetry & Health Endpoints
 
@@ -170,8 +181,8 @@ _Note: `B` and `V` were named `Hb` and `Hv` to avoid collisions with standard UT
 > **All-in-One (AIO) Package Distribution Policy (Non-Commercial Only):**
 > While Melos's own source code and standalone binaries (without bundled weights) are open-source under Apache-2.0, **any All-in-One archive bundling pretrained model weights is strictly restricted to non-commercial use only**. Selling, charging redistribution fees, or bundling the AIO package into commercial software or services is prohibited, and redistributors must comply with all component licenses below:
 
-1. **Melos Engine Source Code & Binaries — [Apache License 2.0](LICENSE)**
-   - All original source code under this repository (including the `rust/` workspace) is licensed under Apache-2.0.
+1. **Melos Engine Source Code, Binaries & Self-Trained Neural Weights — [Apache License 2.0](LICENSE)**
+   - All original source code under this repository (including the `rust/` workspace and `melos_neural/` training/export scripts) and Melos's own pretrained neural ONNX models (`neural/melos-sustain-coart.onnx`, `neural/melos-pitch-formant.onnx`, `neural/melos-style-adapter.onnx`) are licensed under Apache-2.0.
    - Network definition and ONNX export helper scripts under `hnsep/` (`nets.py`, `layers.py`, `convert_hnsep_to_onnx.py`) originate from [`tsurumeso/vocal-remover`](https://github.com/tsurumeso/vocal-remover) and [`yxlllc/vocal-remover`](https://github.com/yxlllc/vocal-remover) under the **[MIT License](hnsep/LICENSE)** (`Copyright (c) 2019 tsurumeso`).
 2. **`pc-nsf-hifigan` Vocoder Weights — [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)**
    - Provided by the [OpenVPI Team](https://github.com/openvpi/vocoders) (DiffSinger Community Vocoder Project; AIO bundles the original official OpenVPI ONNX weights).

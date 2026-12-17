@@ -237,7 +237,7 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
 name = "hifi_bench"
-version = "0.2.2"
+version = "0.4.0"
 dependencies = [
  "hifi_core",
  "hifi_dsp",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "hifi_client"
-version = "0.2.2"
+version = "0.4.0"
 dependencies = [
  "approx",
  "hifi_core",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "hifi_core"
-version = "0.2.2"
+version = "0.4.0"
 dependencies = [
  "approx",
  "bytemuck",
@@ -279,10 +279,11 @@ dependencies = [
 
 [[package]]
 name = "hifi_dsp"
-version = "0.2.2"
+version = "0.4.0"
 dependencies = [
  "approx",
  "hifi_core",
+ "hifi_ivaldi",
  "ndarray",
  "num-complex",
  "realfft",
@@ -292,24 +293,33 @@ dependencies = [
 
 [[package]]
 name = "hifi_effects"
-version = "0.2.2"
+version = "0.4.0"
 dependencies = [
  "approx",
  "hifi_dsp",
+ "hifi_ivaldi",
  "ndarray",
 ]
 
 [[package]]
+name = "hifi_ivaldi"
+version = "0.4.0"
+dependencies = [
+ "ivaldi-build",
+]
+
+[[package]]
 name = "hifi_lufs"
-version = "0.2.2"
+version = "0.4.0"
 dependencies = [
  "approx",
+ "hifi_ivaldi",
  "thiserror",
 ]
 
 [[package]]
 name = "hifi_onnx"
-version = "0.2.2"
+version = "0.4.0"
 dependencies = [
  "approx",
  "libc",
@@ -323,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "hifi_server"
-version = "0.2.2"
+version = "0.4.0"
 dependencies = [
  "approx",
  "axum",
@@ -446,6 +456,10 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "ivaldi-build"
+version = "0.2.0"
 
 [[package]]
 name = "js-sys"

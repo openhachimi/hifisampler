@@ -26,6 +26,13 @@ pub struct PhraseNoteMelSlice {
     pub scale: f64,
     pub p_gain: f64,
     pub volume: f64,
+    /// Normalized 5D vocal style controls `[ht, ho, hr, hb_delta, hg]` in `[-1..1]` (`hg` in `[0..1]`).
+    pub style_ctrl: [f32; 5],
+    /// Normalized UTAU gender control `g / 100.0` in `[-1..1]` for `PitchFormantSession`.
+    pub gender_ctrl: f32,
+    pub anchor_start_sec: f64,
+    pub anchor_end_sec: f64,
+    pub sustain_edit_start_sec: Option<f64>,
 }
 
 /// Timeline item supplied in wavtool execution order.
@@ -81,6 +88,14 @@ pub struct SplicedPhraseExcitation {
     pub crop_start: usize,
     /// Sample end index to crop after Vocoder (`crop_start + total_samples`).
     pub crop_end: usize,
+    /// Smoothly blended 5D vocal style controls `[5, total_frames]` for `StyleAdapterSession`.
+    pub style_ctrl: Array2<f32>,
+    /// Smoothly blended UTAU gender control `[total_frames]` in `[-1..1]` for `PitchFormantSession`.
+    pub gender_ctrl: Vec<f32>,
+    /// Smooth `[0, 1]` mask `[total_frames]` marking long-note sustain tails & cross-note overlaps for `SustainCoartSession`.
+    pub edit_mask: Vec<f32>,
+    /// Voicebank timbre anchor mask `[total_frames]` (`1.0` on clean unstretched voiced frames).
+    pub anchor_mask: Vec<f32>,
 }
 
 /// Computes exact OpenUtau/classic UTAU wavtool placement for a sequence of timeline items.
@@ -398,6 +413,12 @@ pub fn build_spliced_phrase_mel_and_f0(
     let total_frames = pad + active_frames + pad;
 
     let mut mel_out = Array2::<f32>::from_elem((n_mels, total_frames), LOG_SILENCE_FLOOR);
+    let mut style_ctrl_out = Array2::<f32>::zeros((5, total_frames));
+    let mut gender_ctrl_out = vec![0.0_f32; total_frames];
+    let mut raw_edit_active = vec![0.0_f32; active_frames];
+    let mut overlap_boundary_active = vec![false; active_frames];
+    let mut consonant_guard_active = vec![false; active_frames];
+    let mut valid_anchor_core_active = vec![false; active_frames];
     let mut pitch_active = vec![69.0_f64; active_frames];
     let mut voiced_active = vec![false; active_frames];
 
@@ -485,6 +506,12 @@ pub fn build_spliced_phrase_mel_and_f0(
         let mut min_p = f64::INFINITY;
         let mut max_p = f64::NEG_INFINITY;
         let mut hit_pitches: SmallPitchBuf = SmallPitchBuf::new();
+        let mut style_acc = [0.0_f64; 5];
+        let mut gender_acc = 0.0_f64;
+        let mut active_contributors = 0usize;
+        let mut sustain_weight_acc = 0.0_f64;
+        let mut has_consonant_attack = false;
+        let mut in_clean_anchor_core = false;
 
         for &(ei, src_pos_mel, src_pos_pit, w_raw) in &frame_hits {
             let w = match zero_prior_ei {
@@ -500,7 +527,28 @@ pub fn build_spliced_phrase_mel_and_f0(
             if w <= 1e-12 {
                 continue;
             }
+            active_contributors += 1;
             let entry = &entries[ei];
+            let note_t_sec = src_pos_pit * thop_sec;
+            // Protect voicebank fixed-consonant onset region (`t < anchor_start_sec - 10 ms`) from neural vowel smoothing!
+            if w > 0.08 && note_t_sec + 0.010 < entry.slice.anchor_start_sec {
+                has_consonant_attack = true;
+            }
+            if w > 0.85
+                && note_t_sec >= entry.slice.anchor_start_sec
+                && note_t_sec <= entry.slice.anchor_end_sec + 0.5 * thop_sec
+            {
+                in_clean_anchor_core = true;
+            }
+            for (c_idx, acc_slot) in style_acc.iter_mut().enumerate() {
+                *acc_slot += w * (entry.slice.style_ctrl[c_idx] as f64);
+            }
+            gender_acc += w * (entry.slice.gender_ctrl as f64);
+            if let Some(edit_s) = entry.slice.sustain_edit_start_sec {
+                if note_t_sec >= edit_s {
+                    sustain_weight_acc += w;
+                }
+            }
             sample_mel_column(&entry.slice.mel_render, src_pos_mel, &mut note_lin_buf);
             for m in 0..n_mels {
                 let lin = note_lin_buf[m] as f64;
@@ -542,7 +590,98 @@ pub fn build_spliced_phrase_mel_and_f0(
             let amp = power_acc[m].max(0.0).sqrt().max(MIN_LINEAR_AMP as f64) as f32;
             mel_out[[m, dst_col]] = amp.ln();
         }
+        for (c_idx, &val) in style_acc.iter().enumerate() {
+            style_ctrl_out[[c_idx, dst_col]] = val as f32;
+        }
+        gender_ctrl_out[dst_col] = gender_acc as f32;
+        if has_consonant_attack {
+            consonant_guard_active[f] = true;
+        } else if in_clean_anchor_core && active_contributors == 1 {
+            valid_anchor_core_active[f] = true;
+        }
+        if active_contributors > 1 && !has_consonant_attack {
+            overlap_boundary_active[f] = true;
+            raw_edit_active[f] = 1.0;
+        } else if sustain_weight_acc > 0.5 && !has_consonant_attack {
+            raw_edit_active[f] = 1.0;
+        }
         pitch_active[f] = pitch_val;
+    }
+
+    // Also mark butt-joined vowel-to-vowel legato transitions (ovr_ms == 0 where adjacent MelNote spans touch without intervening Silence/DirectAudio)
+    for pair in mel_indices.windows(2) {
+        if pair[1] != pair[0] + 1 {
+            continue;
+        }
+        let sp_a = &layout.spans[pair[0]];
+        let sp_b = &layout.spans[pair[1]];
+        if (sp_b.start_ms - sp_a.end_ms).abs() <= thop_ms * 1.1 {
+            let jb = ((sp_b.start_ms / thop_ms).round() as isize)
+                .clamp(0, active_frames as isize - 1) as usize;
+            if !consonant_guard_active[jb] {
+                overlap_boundary_active[jb] = true;
+            }
+        }
+    }
+    // Dilate vowel-to-vowel coarticulation transition regions by +/- 2 frames (~23 ms) while respecting consonant guard
+    for (f, &is_ov) in overlap_boundary_active.iter().enumerate() {
+        if is_ov {
+            let lo = f.saturating_sub(2);
+            let hi = (f + 2).min(active_frames - 1);
+            for idx in lo..=hi {
+                if voiced_active[idx] && !consonant_guard_active[idx] {
+                    raw_edit_active[idx] = 1.0;
+                }
+            }
+        }
+    }
+
+    // Smooth edit_mask edges with 3-frame Hann ramp (matching V100 `_smooth_mask_1d(ramp=3)`)
+    let mut edit_mask = vec![0.0_f32; total_frames];
+    const HANN_7: [f32; 7] = [0.0, 0.0732233, 0.25, 0.3535534, 0.25, 0.0732233, 0.0];
+    for f in 0..active_frames {
+        if !voiced_active[f] {
+            continue;
+        }
+        let mut sm = 0.0_f32;
+        for (k, &hk) in HANN_7.iter().enumerate() {
+            let idx = (f as isize + k as isize - 3).clamp(0, active_frames as isize - 1) as usize;
+            sm += raw_edit_active[idx] * hk;
+        }
+        edit_mask[pad + f] = (raw_edit_active[f] * 0.85).max(sm).clamp(0.0, 1.0);
+    }
+
+    let mut anchor_mask = vec![0.0_f32; total_frames];
+    for (f, &is_voiced) in voiced_active.iter().enumerate() {
+        let col = pad + f;
+        if is_voiced && valid_anchor_core_active[f] && edit_mask[col] < 0.03 {
+            anchor_mask[col] = 1.0;
+        }
+    }
+    // Fallback if all notes had zero-length anchor spans: use non-consonant unedited voiced frames
+    if !anchor_mask.iter().any(|&a| a > 0.5) {
+        for (f, &is_voiced) in voiced_active.iter().enumerate() {
+            let col = pad + f;
+            if is_voiced && !consonant_guard_active[f] && edit_mask[col] < 0.03 {
+                anchor_mask[col] = 1.0;
+            }
+        }
+    }
+
+    // Replicate edge style & gender controls across front and tail context pad frames
+    for p in 0..pad {
+        for c_idx in 0..5 {
+            style_ctrl_out[[c_idx, p]] = style_ctrl_out[[c_idx, pad]];
+        }
+        gender_ctrl_out[p] = gender_ctrl_out[pad];
+    }
+    for q in 0..pad {
+        let dst_col = pad + active_frames + q;
+        let last_col = pad + active_frames - 1;
+        for c_idx in 0..5 {
+            style_ctrl_out[[c_idx, dst_col]] = style_ctrl_out[[c_idx, last_col]];
+        }
+        gender_ctrl_out[dst_col] = gender_ctrl_out[last_col];
     }
 
     // 2-frame spectral taper into true silent Rest gaps around voiced islands.
@@ -682,6 +821,10 @@ pub fn build_spliced_phrase_mel_and_f0(
         active_frames,
         crop_start,
         crop_end,
+        style_ctrl: style_ctrl_out,
+        gender_ctrl: gender_ctrl_out,
+        edit_mask,
+        anchor_mask,
     })
 }
 
@@ -709,6 +852,11 @@ mod tests {
             scale: 1.0,
             p_gain: 1.0,
             volume: 100.0,
+            style_ctrl: [0.0; 5],
+            gender_ctrl: 0.0,
+            anchor_start_sec: 0.0,
+            anchor_end_sec: (dur_ms / 1000.0).min(0.25),
+            sustain_edit_start_sec: None,
         }
     }
 
@@ -856,6 +1004,11 @@ mod tests {
             scale: 0.5,
             p_gain: 1.0,
             volume: 100.0,
+            style_ctrl: [0.0; 5],
+            gender_ctrl: 0.0,
+            anchor_start_sec: new_start_sec,
+            anchor_end_sec: new_start_sec + 0.15,
+            sustain_edit_start_sec: None,
         };
 
         let layout = layout_phrase_timeline(&[PhraseTimelineItem::MelNote(slice)], sr);

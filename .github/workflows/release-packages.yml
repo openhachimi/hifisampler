@@ -4,13 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Melos release tag (even minor version, e.g. v0.2.2)'
+        description: 'Melos release tag (even minor version, e.g. v0.4.0)'
         required: true
-        default: 'v0.2.2'
+        default: 'v0.4.0'
       models_tag:
-        description: 'Release tag containing pre-packaged melos-*-win64-dml.zip ONNX weights'
+        description: 'Release tag containing pre-packaged melos-*-win64-dml.zip ONNX weights (vocoder/hnsep + neural, or v0.2.0 base)'
         required: true
-        default: 'v0.2.0'
+        default: 'v0.4.0'
+      neural_models_tag:
+        description: 'Optional fallback release tag supplying melos-neural-weights-*.zip / melos-*-win64-dml.zip if models_tag lacks melos/neural/'
+        required: false
+        default: 'v0.4.0'
       platforms:
         description: 'Targets to build (all, unix, or comma-separated ids: win64,macos-arm64,macos-x64,linux-x64,linux-arm64)'
         required: true
@@ -85,10 +89,25 @@ jobs:
           uv venv .venv --clear --python 3.12
           uv pip install --python .venv "${{ matrix.ort_pkg }}"
 
+      - name: Ensure LLVM/Clang on PATH for Ivaldi Windows MSVC kernels
+        if: matrix.id == 'win64'
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path (Join-Path $llvmBin "clang.exe")) {
+            $env:GITHUB_PATH | Out-Null
+            Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+          }
+          $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+          if (-not $clang) {
+            Write-Host "Using VS-bundled LLVM discovery in ivaldi_build..."
+          }
+
       - name: Download ONNX model weights from ${{ inputs.models_tag }}
         env:
           GH_TOKEN: ${{ github.token }}
           MODELS_TAG: ${{ inputs.models_tag }}
+          NEURAL_TAG: ${{ inputs.neural_models_tag }}
         shell: bash
         run: |
           set -e
@@ -105,7 +124,7 @@ jobs:
               for m in zf.infolist():
                   if m.is_dir():
                       continue
-                  for prefix in ("melos/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/", "melos/hnsep/vr/"):
+                  for prefix in ("melos/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/", "melos/hnsep/vr/", "melos/neural/"):
                       if m.filename.startswith(prefix):
                           rel = m.filename[len("melos/"):]
                           out = dst / rel
@@ -114,6 +133,33 @@ jobs:
                               shutil.copyfileobj(src, f)
           PY
           rm -f models_bundle.zip
+          if [ ! -f "neural/melos-sustain-coart.onnx" ] || [ ! -f "neural/melos-pitch-formant.onnx" ] || [ ! -f "neural/melos-style-adapter.onnx" ]; then
+            echo "Fetching neural weights from $NEURAL_TAG ..."
+            if ! gh release download "$NEURAL_TAG" -p "melos-neural-weights-*.zip" -O neural_bundle.zip --clobber 2>/dev/null; then
+              gh release download "$NEURAL_TAG" -p "melos-*-win64-dml.zip" -O neural_bundle.zip --clobber
+            fi
+            "$PY" - <<'PY'
+            import pathlib, shutil, zipfile
+            dst = pathlib.Path(".")
+            with zipfile.ZipFile("neural_bundle.zip") as zf:
+                for m in zf.infolist():
+                    if m.is_dir():
+                        continue
+                    name = m.filename.replace("\\", "/")
+                    if name.startswith("melos/neural/"):
+                        rel = name[len("melos/"):]
+                    elif name.startswith("neural/"):
+                        rel = name
+                    else:
+                        continue
+                    out = dst / rel
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(m) as src, out.open("wb") as f:
+                        shutil.copyfileobj(src, f)
+            PY
+            rm -f neural_bundle.zip
+          fi
+          ls -lh neural/
 
       - name: Build Melos Rust release binaries and run unit/integration tests
         shell: bash
@@ -125,6 +171,8 @@ jobs:
           cargo test -p hifi_core --test test_audio --test test_cache --release
           cargo test -p hifi_dsp --test test_dsp_parity --release
           cargo test -p hifi_effects --test test_effects --release
+          cargo test -p hifi_lufs --test test_lufs --release
+          cargo test -p hifi_onnx --test integration_tests --release
           cargo test -p hifi_server --test server_integration --test test_phrase_pipeline --release
           cargo build --release -p hifi_server -p hifi_client
 
@@ -148,12 +196,29 @@ jobs:
             --models-root "$PWD" \
             --out-dir "$PWD/dist"
 
-      - name: Upload Melos release assets to ${{ inputs.tag }}
+      - name: Upload Melos platform release assets to ${{ inputs.tag }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
         shell: bash
         run: |
           set -e
-          cp ./rust/melos.yaml dist/melos.yaml
-          gh release upload "$RELEASE_TAG" dist/melos-* dist/melos.yaml dist/summary-*.json --clobber
+          gh release upload "$RELEASE_TAG" dist/melos-* dist/summary-*.json --clobber
+
+  upload-shared-manifest:
+    name: Upload Shared melos.yaml Manifest
+    needs: package-melos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout melos release ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Upload melos.yaml to ${{ inputs.tag }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          gh release upload "$RELEASE_TAG" rust/melos.yaml --clobber

@@ -1,7 +1,7 @@
 use crate::phrase_mgr::{PhraseBatchRequest, WavtoolStepRequest};
 use crate::stats::StatsCollector;
 use hifi_core::utau::{note_to_midi, parse_flags, parse_tempo, UtauFlags};
-use ndarray::{Array4, ArrayView2};
+use ndarray::{Array2, Array4, ArrayView2};
 use std::path::{Path, PathBuf};
 
 /// Errors produced during note synthesis.
@@ -137,6 +137,47 @@ pub trait OnnxRunner: Send + Sync {
         mel_n_mels_by_t: ArrayView2<f32>,
         f0: &[f32],
     ) -> Result<Vec<f32>, ResampleError>;
+
+    fn has_sustain_coart(&self) -> bool {
+        false
+    }
+
+    fn has_pitch_formant(&self) -> bool {
+        false
+    }
+
+    fn has_style_adapter(&self) -> bool {
+        false
+    }
+
+    fn run_sustain_coart(
+        &self,
+        mel_coarse: ArrayView2<f32>,
+        _f0_hz: &[f32],
+        _edit_mask: &[f32],
+        _anchor_mask: &[f32],
+    ) -> Result<Array2<f32>, ResampleError> {
+        Ok(mel_coarse.to_owned())
+    }
+
+    fn run_pitch_formant(
+        &self,
+        mel_in: ArrayView2<f32>,
+        _f0_target: &[f32],
+        _gender_ctrl: &[f32],
+    ) -> Result<Array2<f32>, ResampleError> {
+        Ok(mel_in.to_owned())
+    }
+
+    fn run_style_adapter(
+        &self,
+        mel_in: ArrayView2<f32>,
+        _f0_hz: &[f32],
+        _style_ctrl: ArrayView2<f32>,
+    ) -> Result<(Array2<f32>, Array2<f32>), ResampleError> {
+        let frames = mel_in.ncols();
+        Ok((mel_in.to_owned(), Array2::<f32>::zeros((3, frames))))
+    }
 }
 
 /// Thread-safe server resampler engine matching `backend/resampler.py`.

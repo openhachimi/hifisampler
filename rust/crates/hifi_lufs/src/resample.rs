@@ -187,6 +187,31 @@ pub fn resample_poly_fast(x: &[f32], orig_sr: u32, target_sr: u32) -> Result<Vec
     let n_out = (n_in * up).div_ceil(down);
     let compute_len = n_out.min(expected_len);
 
+    // Try cross-device multi-ISA Ivaldi polyphase FIR kernel (zero-padded to uniform branch_len).
+    let max_branch_len = branches.iter().map(Vec::len).max().unwrap_or(0);
+    if max_branch_len > 0 && compute_len > 0 {
+        let mut flat_branches = vec![0.0_f32; up * max_branch_len];
+        for (phase, branch) in branches.iter().enumerate() {
+            let dst =
+                &mut flat_branches[phase * max_branch_len..phase * max_branch_len + branch.len()];
+            dst.copy_from_slice(branch);
+        }
+        if let Some(mut out) = hifi_ivaldi::try_polyphase_resample(
+            x,
+            &flat_branches,
+            up,
+            down,
+            max_branch_len,
+            half_len,
+            compute_len,
+        ) {
+            if out.len() < expected_len {
+                out.resize(expected_len, 0.0);
+            }
+            return Ok(out);
+        }
+    }
+
     // Linear trend slope for `padtype = "line"`. For len == 1, avoid NaN by extending constantly.
     let slope = if n_in > 1 {
         ((x[n_in - 1] as f64) - (x[0] as f64)) / ((n_in - 1) as f64)

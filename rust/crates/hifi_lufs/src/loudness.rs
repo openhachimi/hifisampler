@@ -185,6 +185,17 @@ pub fn measure_lufs_multichannel(
 
     let sos = k_weighting_sos(sample_rate)?;
     let num_frames = interleaved.len() / channels;
+    let block_samples = ((sample_rate as f64 * block_size).round_ties_even() as usize).max(1);
+    let hop_samples = (block_samples / 4).max(1); // 75% overlap (100 ms hop for 400 ms block)
+
+    if channels == 1 {
+        if let Some(lufs) =
+            hifi_ivaldi::try_lufs_kweight(interleaved, &sos, block_samples, hop_samples)
+        {
+            return Ok(lufs);
+        }
+    }
+
     let mut sq_weighted = vec![0.0_f64; num_frames];
 
     for ch in 0..channels {
@@ -197,9 +208,6 @@ pub fn measure_lufs_multichannel(
             &mut sq_weighted,
         );
     }
-
-    let block_samples = ((sample_rate as f64 * block_size).round_ties_even() as usize).max(1);
-    let hop_samples = (block_samples / 4).max(1); // 75% overlap (100 ms hop for 400 ms block)
 
     if num_frames < block_samples {
         let mean_sq = sq_weighted.iter().sum::<f64>() / (num_frames as f64);

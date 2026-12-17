@@ -173,6 +173,11 @@ pub struct MelSpectrogram {
     mel_basis: Array2<f32>,
     /// Precomputed sparse non-zero filterbank intervals `(k_start, contiguous_weights)` per Mel row.
     sparse_mel_rows: Vec<(usize, Vec<f32>)>,
+    /// Flat CSR metadata for fused multi-ISA Ivaldi Mel+DRC kernel.
+    sparse_row_k_start: Vec<i32>,
+    sparse_row_offset: Vec<i32>,
+    sparse_row_len: Vec<i32>,
+    sparse_flat_weights: Vec<f32>,
     hann_cache: Mutex<WindowLru>,
 }
 
@@ -221,13 +226,25 @@ impl MelSpectrogram {
 
         let n_freqs = mel_basis.ncols();
         let mut sparse_mel_rows = Vec::with_capacity(config.n_mels);
+        let mut sparse_row_k_start = Vec::with_capacity(config.n_mels);
+        let mut sparse_row_offset = Vec::with_capacity(config.n_mels);
+        let mut sparse_row_len = Vec::with_capacity(config.n_mels);
+        let mut sparse_flat_weights = Vec::new();
         for m in 0..config.n_mels {
             let row = mel_basis.row(m);
             let first_nz = (0..n_freqs).find(|&k| row[k] != 0.0);
             let last_nz = (0..n_freqs).rfind(|&k| row[k] != 0.0);
             if let (Some(k0), Some(k1)) = (first_nz, last_nz) {
-                sparse_mel_rows.push((k0, row.slice(s![k0..=k1]).to_vec()));
+                let w = row.slice(s![k0..=k1]).to_vec();
+                sparse_row_k_start.push(k0 as i32);
+                sparse_row_offset.push(sparse_flat_weights.len() as i32);
+                sparse_row_len.push(w.len() as i32);
+                sparse_flat_weights.extend_from_slice(&w);
+                sparse_mel_rows.push((k0, w));
             } else {
+                sparse_row_k_start.push(0);
+                sparse_row_offset.push(sparse_flat_weights.len() as i32);
+                sparse_row_len.push(0);
                 sparse_mel_rows.push((0, Vec::new()));
             }
         }
@@ -236,6 +253,10 @@ impl MelSpectrogram {
             config,
             mel_basis,
             sparse_mel_rows,
+            sparse_row_k_start,
+            sparse_row_offset,
+            sparse_row_len,
+            sparse_flat_weights,
             hann_cache: Mutex::new(WindowLru::new(MAX_WINDOW_CACHE_SIZE)),
         })
     }
@@ -389,15 +410,158 @@ impl MelSpectrogram {
 
     /// Computes a gender-adjusted `[n_mels, n_frames]` Mel spectrogram and applies natural-log
     /// dynamic range compression in-place (`ln(max(x, 1e-9))`).
+    ///
+    /// Uses the fused cross-device Ivaldi `melos_mel_drc_kernel` (complex hypot + sparse Mel
+    /// projection + transpose + vectorized log DRC) when active, with seamless pure-Rust fallback.
     pub fn compute_compressed_with_gender(
         &self,
         audio: &[f32],
         gender: f64,
         speed: f64,
     ) -> Result<Array2<f32>, DspError> {
-        let mut mel = self.compute_with_gender(audio, gender, speed)?;
+        let g = gender.clamp(-100.0, 100.0);
+        let key_shift = -g * 0.06;
+        if let Some(fused) =
+            self.try_compute_fused_drc(audio, key_shift, speed, 1.0, DEFAULT_DRC_CLIP_VAL)?
+        {
+            return Ok(fused);
+        }
+        let mut mel = self.compute(audio, key_shift, speed)?;
         dynamic_range_compression_inplace(&mut mel, 1.0, DEFAULT_DRC_CLIP_VAL);
         Ok(mel)
+    }
+
+    fn try_compute_fused_drc(
+        &self,
+        audio: &[f32],
+        key_shift: f64,
+        speed: f64,
+        drc_c: f32,
+        clip_val: f32,
+    ) -> Result<Option<Array2<f32>>, DspError> {
+        if hifi_ivaldi::active_isa_tier() == 0 {
+            return Ok(None);
+        }
+        if !key_shift.is_finite() || !speed.is_finite() || speed <= 0.0 {
+            return Err(DspError::InvalidParameter {
+                name: "key_shift/speed",
+                reason: format!("invalid key_shift={key_shift}, speed={speed}"),
+            });
+        }
+
+        let key_shift_clamped = key_shift.clamp(-24.0, 24.0);
+        let factor = 2.0_f64.powf(key_shift_clamped / 12.0);
+        let n_fft_new = (self.config.n_fft as f64 * factor).round_ties_even() as isize;
+        let win_size_new = (self.config.win_size as f64 * factor).round_ties_even() as isize;
+        let hop_length = (self.config.hop_length as f64 * speed).round_ties_even() as isize;
+
+        if n_fft_new <= 0 || win_size_new <= 0 || hop_length <= 0 {
+            return Err(DspError::InvalidParameter {
+                name: "stft_sizes",
+                reason: format!(
+                    "n_fft_new={n_fft_new}, win_size_new={win_size_new}, hop_length={hop_length} must be > 0"
+                ),
+            });
+        }
+
+        let n_fft_u = n_fft_new as usize;
+        let win_size_u = win_size_new as usize;
+        let hop_u = hop_length as usize;
+        let window = self.get_window(win_size_u);
+        let window_padded: Cow<'_, [f32]> = if window.len() == n_fft_u {
+            Cow::Borrowed(&window[..])
+        } else {
+            Cow::Owned(pad_window_to_nfft(&window, n_fft_u)?)
+        };
+
+        let pad_left = (win_size_new - hop_length).div_euclid(2);
+        let pad_right = (win_size_new - hop_length + 1).div_euclid(2);
+        let mut y_padded = reflect_pad_1d(audio, pad_left, pad_right);
+        if self.config.center {
+            let pad_c = (n_fft_u / 2) as isize;
+            y_padded = reflect_pad_1d(&y_padded, pad_c, pad_c);
+        }
+        if y_padded.len() < n_fft_u {
+            y_padded.resize(n_fft_u, 0.0);
+        }
+
+        let n_frames = (y_padded.len() - n_fft_u) / hop_u + 1;
+        let target_bins = self.config.n_fft / 2 + 1;
+        let src_bins = n_fft_u / 2 + 1;
+        let copy_bins = src_bins.min(target_bins);
+
+        let plan = cached_forward_rfft_plan(n_fft_u)?;
+        let (mut time_buf, mut out_spec, mut scratch, mut complex_buf) = plan.new_scratch(n_fft_u);
+
+        let scale = if key_shift != 0.0 {
+            (self.config.win_size as f64 / win_size_u as f64) as f32
+        } else {
+            1.0
+        };
+
+        let mut spec_re = vec![0.0_f32; n_frames * target_bins];
+        let mut spec_im = vec![0.0_f32; n_frames * target_bins];
+
+        for t in 0..n_frames {
+            let start = t * hop_u;
+            let frame_samples = &y_padded[start..start + n_fft_u];
+            for ((dst, &s), &w) in time_buf
+                .iter_mut()
+                .zip(frame_samples.iter())
+                .zip(window_padded.iter())
+            {
+                *dst = s * w;
+            }
+            plan.process(&mut time_buf, &mut out_spec, &mut scratch, &mut complex_buf)?;
+
+            let row_off = t * target_bins;
+            for (k, c) in out_spec[..copy_bins].iter().enumerate() {
+                spec_re[row_off + k] = c.re;
+                spec_im[row_off + k] = c.im;
+            }
+        }
+
+        if let Some(flat_mel) = hifi_ivaldi::try_mel_drc(
+            &spec_re,
+            &spec_im,
+            n_frames,
+            target_bins,
+            &self.sparse_row_k_start,
+            &self.sparse_row_offset,
+            &self.sparse_row_len,
+            &self.sparse_flat_weights,
+            scale,
+            clip_val,
+            drc_c,
+        ) {
+            let mel = Array2::from_shape_vec((self.config.n_mels, n_frames), flat_mel)
+                .expect("mel_drc output shape matches (n_mels, n_frames)");
+            return Ok(Some(mel));
+        }
+
+        // Pure-Rust fallback directly reusing computed `spec_re`/`spec_im` (zero duplicate RFFT work)
+        let mut mag_buf = vec![0.0_f32; target_bins];
+        let mut mel = Array2::<f32>::zeros((self.config.n_mels, n_frames));
+        let mel_slice = mel.as_slice_mut().expect("fresh Array2 is contiguous");
+        for t in 0..n_frames {
+            let row_off = t * target_bins;
+            for k in 0..copy_bins {
+                let re = spec_re[row_off + k];
+                let im = spec_im[row_off + k];
+                mag_buf[k] = (re * re + im * im).sqrt() * scale;
+            }
+            for (m, (k_start, weights)) in self.sparse_mel_rows.iter().enumerate() {
+                let mut acc = 0.0_f32;
+                if !weights.is_empty() {
+                    let mag_slice = &mag_buf[*k_start..(*k_start + weights.len())];
+                    for (&w, &mag) in weights.iter().zip(mag_slice.iter()) {
+                        acc += w * mag;
+                    }
+                }
+                mel_slice[m * n_frames + t] = (acc.max(clip_val) * drc_c).ln();
+            }
+        }
+        Ok(Some(mel))
     }
 
     /// Computes a `[batch, n_mels, n_frames]` Mel spectrogram for a 2D batch `[batch, samples]`.

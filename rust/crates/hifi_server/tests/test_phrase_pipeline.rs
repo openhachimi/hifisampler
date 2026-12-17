@@ -10,7 +10,7 @@ use hifi_server::pipeline::RealResampleEngine;
 use hifi_server::resampler::{OnnxRunner, ResampleEngine, ResampleError};
 use hifi_server::routes::{build_router, AppState};
 use hifi_server::stats::StatsCollector;
-use ndarray::{Array4, ArrayView2};
+use ndarray::{Array2, Array4, ArrayView2};
 use std::f32::consts::PI;
 use std::fs;
 use std::path::Path;
@@ -1117,6 +1117,164 @@ async fn step0_phrase_prefetch_accelerates_exact_matches_and_falls_back_on_arg_m
         "expected A4 (69.0) after arg mismatch fallback, got {}",
         loaded_n2.pitch_render[0]
     );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+struct NeuralCountingMockOnnx {
+    hnsep_calls: AtomicUsize,
+    style_calls: AtomicUsize,
+    sustain_calls: AtomicUsize,
+    vocoder_calls: AtomicUsize,
+}
+
+impl NeuralCountingMockOnnx {
+    fn new() -> Self {
+        Self {
+            hnsep_calls: AtomicUsize::new(0),
+            style_calls: AtomicUsize::new(0),
+            sustain_calls: AtomicUsize::new(0),
+            vocoder_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl OnnxRunner for NeuralCountingMockOnnx {
+    fn hnsep_uses_gpu(&self) -> bool {
+        false
+    }
+
+    fn vocoder_uses_gpu(&self) -> bool {
+        false
+    }
+
+    fn has_sustain_coart(&self) -> bool {
+        true
+    }
+
+    fn has_style_adapter(&self) -> bool {
+        true
+    }
+
+    fn run_hnsep_mask(&self, stft_tensor: &Array4<f32>) -> Result<Array4<f32>, ResampleError> {
+        self.hnsep_calls.fetch_add(1, Ordering::SeqCst);
+        let (_, _, f, t) = stft_tensor.dim();
+        Ok(Array4::<f32>::from_elem((1, 2, f, t), 0.5))
+    }
+
+    fn run_style_adapter(
+        &self,
+        mel_in: ArrayView2<f32>,
+        _f0_hz: &[f32],
+        style_ctrl: ArrayView2<f32>,
+    ) -> Result<(Array2<f32>, Array2<f32>), ResampleError> {
+        self.style_calls.fetch_add(1, Ordering::SeqCst);
+        let frames = mel_in.ncols();
+        let mut mel_out = mel_in.to_owned();
+        for t in 0..frames {
+            let ht = style_ctrl[[0, t]];
+            for m in 0..mel_out.nrows() {
+                mel_out[[m, t]] += 0.15 * ht;
+            }
+        }
+        let mut gr = Array2::<f32>::zeros((3, frames));
+        for t in 0..frames {
+            let hg = style_ctrl[[4, t]].clamp(0.0, 1.0);
+            gr[[0, t]] = 0.6 * hg;
+            gr[[1, t]] = 0.3 * hg;
+            gr[[2, t]] = 0.7 * hg;
+        }
+        Ok((mel_out, gr))
+    }
+
+    fn run_sustain_coart(
+        &self,
+        mel_coarse: ArrayView2<f32>,
+        _f0_hz: &[f32],
+        edit_mask: &[f32],
+        _anchor_mask: &[f32],
+    ) -> Result<Array2<f32>, ResampleError> {
+        assert!(
+            edit_mask.iter().any(|&m| m > 0.5),
+            "SustainCoart must only be invoked when edit_mask has active frames"
+        );
+        self.sustain_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(mel_coarse.to_owned())
+    }
+
+    fn run_vocoder(&self, _mel: ArrayView2<f32>, f0: &[f32]) -> Result<Vec<f32>, ResampleError> {
+        self.vocoder_calls.fetch_add(1, Ordering::SeqCst);
+        let hop = 512usize;
+        let total = f0.len().max(1) * hop;
+        let out: Vec<f32> = (0..total)
+            .map(|i| 0.25 * (2.0 * PI * 330.0 * (i as f32) / 44100.0).sin())
+            .collect();
+        Ok(out)
+    }
+}
+
+#[test]
+fn v03_neural_style_and_sustain_coart_collapse_base_cache_and_run_single_phrase_pass() {
+    let tmp = std::env::temp_dir().join(format!("melos_v03_neural_test_{}", Uuid::new_v4()));
+    fs::create_dir_all(&tmp).unwrap();
+    let in_wav = tmp.join("sample_a.wav");
+    generate_sine_wav(&in_wav, 0.45);
+
+    let onnx = Arc::new(NeuralCountingMockOnnx::new());
+    let cfg = ServerConfig::default();
+    let engine = RealResampleEngine::new(cfg, Arc::clone(&onnx) as Arc<dyn OnnxRunner>).unwrap();
+    let stats = StatsCollector::default();
+
+    let out_phrase = tmp.join("phrase_v03.wav");
+    let mut args1 = make_resampler_args(&in_wav, &tmp.join("n1.wav"), "C4", "1400");
+    args1[4] = "Ht60Ho35Hr45HG70P80".to_string();
+    let mut args2 = make_resampler_args(&in_wav, &tmp.join("n2.wav"), "E4", "500");
+    args2[4] = "Ht-45Ho-30Hr-40P80".to_string();
+
+    let batch_req = PhraseBatchRequest {
+        output_file: out_phrase.to_string_lossy().to_string(),
+        notes: vec![
+            PhraseBatchNoteSpec {
+                is_silence: false,
+                resampler_args: Some(args1),
+                wav_file: None,
+                stp_ms: 0.0,
+                dur_ms: 1350.0,
+                envelope: env_tokens(0.0),
+            },
+            PhraseBatchNoteSpec {
+                is_silence: false,
+                resampler_args: Some(args2),
+                wav_file: None,
+                stp_ms: 0.0,
+                dur_ms: 480.0,
+                envelope: env_tokens(60.0),
+            },
+        ],
+    };
+
+    engine.render_phrase_batch(batch_req, &stats).unwrap();
+
+    assert_eq!(onnx.hnsep_calls.load(Ordering::SeqCst), 0);
+    let cache_bins: Vec<_> = fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".melos.bin"))
+        .collect();
+    assert_eq!(
+        cache_bins.len(),
+        1,
+        "Expected single collapsed base .melos.bin cache, found: {:?}",
+        cache_bins.iter().map(|e| e.file_name()).collect::<Vec<_>>()
+    );
+
+    assert_eq!(onnx.style_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(onnx.sustain_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(onnx.vocoder_calls.load(Ordering::SeqCst), 1);
+
+    let rendered = read_wav(&out_phrase).unwrap();
+    assert!(rendered.samples.len() > 44_100);
+    assert!(rendered.samples.iter().any(|&s| s.abs() > 0.02));
 
     let _ = fs::remove_dir_all(&tmp);
 }

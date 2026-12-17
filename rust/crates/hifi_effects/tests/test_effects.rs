@@ -3,9 +3,9 @@ use std::f64::consts::PI;
 use approx::assert_abs_diff_eq;
 use hifi_effects::{
     apply_amplitude_modulation, apply_hg_growl, apply_lf_vocal_fry, apply_lf_vocal_fry_in_place,
-    apply_scale_inverse, apply_volume_and_peak_limit, butter_sos, growl, growl_with_params,
-    prepare_vocal_fry_excitation, slaney_mel_filterbank, sosfilt, sosfilt_zi, sosfiltfilt,
-    Akima1DInterpolator, ButterBand, FryExcitationResult, VocalFryInput,
+    apply_neural_subharmonic_growl, apply_scale_inverse, apply_volume_and_peak_limit, butter_sos,
+    growl, growl_with_params, prepare_vocal_fry_excitation, slaney_mel_filterbank, sosfilt,
+    sosfilt_zi, sosfiltfilt, Akima1DInterpolator, ButterBand, FryExcitationResult, VocalFryInput,
 };
 use ndarray::Array2;
 
@@ -773,4 +773,41 @@ fn test_amplitude_modulation_and_volume_scaling() {
     let mut vol_zero = vec![0.6_f32, -0.4];
     apply_volume_and_peak_limit(&mut vol_zero, 0.0, 1.0);
     assert_eq!(vol_zero, vec![0.0_f32, 0.0]);
+}
+
+#[test]
+fn test_neural_subharmonic_growl_zero_identity_and_rms_locked_subharmonics() {
+    let n_frames = 64usize;
+    let n_samples = n_frames * HOP_SIZE;
+    let f0_frames = vec![260.0_f32; n_frames];
+    let audio: Vec<f32> = (0..n_samples)
+        .map(|n| {
+            let t = n as f64 / SR as f64;
+            (0.35 * (2.0 * PI * 260.0 * t).sin()
+                + 0.25 * (2.0 * PI * 520.0 * t).sin()
+                + 0.15 * (2.0 * PI * 780.0 * t).sin()) as f32
+        })
+        .collect();
+
+    let zeros = vec![0.0_f32; n_frames];
+    let untouched =
+        apply_neural_subharmonic_growl(&audio, SR, HOP_SIZE, &f0_frames, &zeros, &zeros, &zeros);
+    assert_eq!(untouched, audio);
+
+    let g2 = vec![0.75_f32; n_frames];
+    let g3 = vec![0.40_f32; n_frames];
+    let gam = vec![0.65_f32; n_frames];
+    let growled = apply_neural_subharmonic_growl(&audio, SR, HOP_SIZE, &f0_frames, &g2, &g3, &gam);
+    assert_eq!(growled.len(), audio.len());
+    assert!(growled.iter().all(|v| v.is_finite()));
+    assert_ne!(growled, audio);
+
+    let rms_in = (audio.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / n_samples as f64).sqrt();
+    let rms_out =
+        (growled.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / n_samples as f64).sqrt();
+    let db_diff = 20.0 * (rms_out / rms_in).log10();
+    assert!(
+        db_diff.abs() < 1.5,
+        "Expected neural subharmonic growl RMS within +/-1.5 dB, got {db_diff:.3} dB"
+    );
 }

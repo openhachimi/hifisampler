@@ -84,17 +84,25 @@ pub struct ServerConfig {
     pub vocoder_path: String,
     pub model_type: String,
     pub hnsep_model_path: String,
+    pub sustain_coart_path: String,
+    pub pitch_formant_path: String,
+    pub style_adapter_path: String,
     pub wave_norm: bool,
     pub trim_silence: bool,
     pub silence_threshold: f32,
     pub loop_mode: bool,
     pub auto_vocal_fry: bool,
     pub peak_limit: f32,
+    pub neural_sustain_coart: bool,
+    pub neural_pitch_formant: bool,
+    pub neural_style_adapter: bool,
     pub max_workers: MaxWorkersConfig,
     pub device: String,
     pub device_preference: DevicePreference,
     pub hnsep_device: Option<String>,
     pub hnsep_device_preference: Option<DevicePreference>,
+    pub neural_device: Option<String>,
+    pub neural_device_preference: Option<DevicePreference>,
     pub fp16: bool,
     pub idle_timeout: u64,
 }
@@ -115,17 +123,25 @@ impl Default for ServerConfig {
             vocoder_path: "./pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx".to_string(),
             model_type: "onnx".to_string(),
             hnsep_model_path: "./hnsep/vr/model.onnx".to_string(),
+            sustain_coart_path: "./neural/melos-sustain-coart.onnx".to_string(),
+            pitch_formant_path: "./neural/melos-pitch-formant.onnx".to_string(),
+            style_adapter_path: "./neural/melos-style-adapter.onnx".to_string(),
             wave_norm: true,
             trim_silence: true,
             silence_threshold: -52.0,
             loop_mode: true,
             auto_vocal_fry: true,
             peak_limit: 1.0,
+            neural_sustain_coart: true,
+            neural_pitch_formant: true,
+            neural_style_adapter: true,
             max_workers: MaxWorkersConfig::Fixed(2),
             device: "auto".to_string(),
             device_preference: DevicePreference::Auto,
             hnsep_device: None,
             hnsep_device_preference: None,
+            neural_device: None,
+            neural_device_preference: None,
             fp16: false,
             idle_timeout: 0,
         }
@@ -163,6 +179,12 @@ impl ServerConfig {
         self.device_preference = DevicePreference::parse(&self.device);
         self.hnsep_device_preference = self
             .hnsep_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(DevicePreference::parse);
+        self.neural_device_preference = self
+            .neural_device
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -212,6 +234,15 @@ impl ServerConfig {
         if let Some(v) = get_str(flat, "hnsep_model_path") {
             self.hnsep_model_path = v;
         }
+        if let Some(v) = get_str(flat, "sustain_coart_path") {
+            self.sustain_coart_path = v;
+        }
+        if let Some(v) = get_str(flat, "pitch_formant_path") {
+            self.pitch_formant_path = v;
+        }
+        if let Some(v) = get_str(flat, "style_adapter_path") {
+            self.style_adapter_path = v;
+        }
         if let Some(v) = get_bool(flat, "wave_norm") {
             self.wave_norm = v;
         }
@@ -229,6 +260,15 @@ impl ServerConfig {
         }
         if let Some(v) = get_f64(flat, "peak_limit") {
             self.peak_limit = v as f32;
+        }
+        if let Some(v) = get_bool(flat, "neural_sustain_coart") {
+            self.neural_sustain_coart = v;
+        }
+        if let Some(v) = get_bool(flat, "neural_pitch_formant") {
+            self.neural_pitch_formant = v;
+        }
+        if let Some(v) = get_bool(flat, "neural_style_adapter") {
+            self.neural_style_adapter = v;
         }
         if let Some(val) = flat.get("max_workers") {
             match val {
@@ -253,6 +293,9 @@ impl ServerConfig {
         }
         if let Some(v) = get_str(flat, "hnsep_device") {
             self.hnsep_device = Some(v);
+        }
+        if let Some(v) = get_str(flat, "neural_device") {
+            self.neural_device = Some(v);
         }
         if let Some(v) = get_bool(flat, "fp16") {
             self.fp16 = v;

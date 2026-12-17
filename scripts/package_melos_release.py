@@ -136,44 +136,43 @@ def derive_platform_meta(pkg_platform: str) -> dict[str, object]:
     raise ValueError(f"Unsupported --platform value: {pkg_platform!r}")
 
 
-def make_aio_config_yaml(version_num: str, label: str) -> str:
-    return f"""\
-# Melos Default Server Configuration ({label})
-# Copy melos-server.default.yaml -> melos-server.yaml to customize settings (upgrade-safe).
-version: {version_num}
+def make_aio_config_yaml(repo_root: Path, version_num: str, label: str) -> str:
+    base_path = repo_root / "melos-server.default.yaml"
+    if not base_path.is_file():
+        raise FileNotFoundError(f"Missing canonical default config: {base_path}")
+    lines = base_path.read_text(encoding="utf-8").splitlines()
+    out_lines: list[str] = []
+    replaced_header = False
+    replaced_version = False
+    for line in lines:
+        if not replaced_header and line.startswith("# Melos Default Server Configuration"):
+            out_lines.append(f"# Melos Default Server Configuration ({label})")
+            replaced_header = True
+        elif not replaced_version and line.startswith("version:"):
+            out_lines.append(f"version: {version_num}")
+            replaced_version = True
+        else:
+            out_lines.append(line)
+    if not replaced_version:
+        out_lines.insert(2 if len(out_lines) >= 2 else 0, f"version: {version_num}")
+    return "\n".join(out_lines) + "\n"
 
-model:
-  vocoder_path: "./pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx"
-  model_type: "onnx"
-  hnsep_model_path: "./hnsep/vr/model.onnx"
 
-audio:
-  sample_rate: 44100
-  win_size: 2048
-  hop_size: 512
-  origin_hop_size: 128
-  n_mels: 128
-  n_fft: 2048
-  mel_fmin: 40
-  mel_fmax: 16000
-
-processing:
-  wave_norm: true
-  trim_silence: true
-  silence_threshold: -52.0
-  loop_mode: true
-  auto_vocal_fry: true
-  peak_limit: 1.0
-  fill: 6
-
-performance:
-  max_workers: 2
-  device: "auto"
-  # Optional override for HN-SEP device ("auto" follows device; set "cpu" on older integrated GPUs if desired)
-  hnsep_device: "auto"
-  fp16: false
-  idle_timeout: 0
-"""
+def read_workspace_cargo_version(repo_root: Path) -> str | None:
+    cargo_toml = repo_root / "rust" / "Cargo.toml"
+    if not cargo_toml.is_file():
+        return None
+    in_ws_pkg = False
+    for raw in cargo_toml.read_text(encoding="utf-8").splitlines():
+        s = raw.strip()
+        if s.startswith("["):
+            in_ws_pkg = s == "[workspace.package]"
+            continue
+        if in_ws_pkg and s.startswith("version"):
+            parts = s.split("=", 1)
+            if len(parts) == 2:
+                return parts[1].strip().strip("\"'")
+    return None
 
 
 def sha256_file(path: Path) -> str:
@@ -353,7 +352,7 @@ def populate_common_binaries(
     writer.add_file(repo_root / "README_zh_cn.md", f"{prefix}/README_zh_cn.md")
     writer.add_file(repo_root / "hnsep" / "LICENSE", f"{prefix}/hnsep/LICENSE")
     writer.add_text(
-        make_aio_config_yaml(version_num, str(meta["config_label"])),
+        make_aio_config_yaml(repo_root, version_num, str(meta["config_label"])),
         f"{prefix}/melos-server.default.yaml",
         crlf=is_win,
     )
@@ -425,6 +424,9 @@ def assert_clean_archive(archive_path: Path, meta: dict[str, object], expect_mod
         "melos/hnsep/LICENSE",
         "melos/hnsep/vr/model.onnx",
         "melos/hnsep/vr/config.yaml",
+        "melos/neural/melos-sustain-coart.onnx",
+        "melos/neural/melos-pitch-formant.onnx",
+        "melos/neural/melos-style-adapter.onnx",
         "melos/THIRD_PARTY_NOTICES/onnxruntime-LICENSE.txt",
         "melos/THIRD_PARTY_NOTICES/onnxruntime-ThirdPartyNotices.txt",
     }
@@ -506,6 +508,23 @@ def build_archives(
 
             writer.add_file(hnsep_vr_dir / "model.onnx", f"{prefix}/hnsep/vr/model.onnx")
             writer.add_file(hnsep_vr_dir / "config.yaml", f"{prefix}/hnsep/vr/config.yaml")
+
+            for neural_name in (
+                "melos-sustain-coart.onnx",
+                "melos-pitch-formant.onnx",
+                "melos-style-adapter.onnx",
+            ):
+                found_neural = None
+                for cand_dir in (models_root / "neural", repo_root / "neural"):
+                    cand_file = cand_dir / neural_name
+                    if cand_file.is_file():
+                        found_neural = cand_file
+                        break
+                if found_neural is None:
+                    raise FileNotFoundError(
+                        f"Missing required Melos neural weight '{neural_name}' under '{models_root / 'neural'}' or '{repo_root / 'neural'}'"
+                    )
+                writer.add_file(found_neural, f"{prefix}/neural/{neural_name}")
 
         aio_names = assert_clean_archive(aio_path, meta, expect_models=True)
         print(f"[build] {aio_path.name}: {len(aio_names)} entries, {aio_path.stat().st_size:,} bytes")
@@ -611,6 +630,46 @@ def kill_smoke_server(server_exe: Path) -> None:
         subprocess.run(["pkill", "-TERM", "-f", str(server_exe)], capture_output=True, timeout=5)
         time.sleep(0.3)
         subprocess.run(["pkill", "-KILL", "-f", str(server_exe)], capture_output=True, timeout=5)
+
+
+def verify_bins_only_archive(bins_path: Path, version_tag: str, meta: dict[str, object]) -> None:
+    version_num = version_tag.lstrip("vV")
+    os_kind = str(meta["os_kind"])
+    bins = tuple(meta["bins"])  # type: ignore[arg-type]
+    tmp_root = Path(tempfile.mkdtemp(prefix="melos_bins_smoke_"))
+    try:
+        extract_archive(bins_path, tmp_root, str(meta["ext"]))
+        melos_dir = tmp_root / "melos"
+        env = (
+            {
+                "SystemRoot": os.environ.get("SystemRoot", r"C:\Windows"),
+                "WINDIR": os.environ.get("WINDIR", r"C:\Windows"),
+                "PATH": r"C:\Windows\System32;C:\Windows",
+            }
+            if os_kind == "windows"
+            else {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+        )
+        for bin_name, prefix in (
+            (bins[2], f"melos-server {version_num}"),
+            (bins[0], f"melos {version_num}"),
+            (bins[1], f"melos-wavtool {version_num}"),
+        ):
+            res = subprocess.run(
+                [str(melos_dir / bin_name), "--version"],
+                cwd=str(melos_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=10,
+            )
+            if res.returncode != 0 or prefix not in res.stdout:
+                raise AssertionError(
+                    f"bins-only {bin_name} --version failed: rc={res.returncode}, stdout={res.stdout!r}, stderr={res.stderr!r}"
+                )
+        print(f"[smoke] bins-only archive verified: all 3 binaries in {bins_path.name} report v{version_num}.")
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
 
 
 def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, object]) -> dict:
@@ -788,13 +847,13 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
             "@set helper=temp_helper.bat\r\n"
             f"@set cachedir={work_dir / 'cache'}\r\n"
             '@del "%output%" 2>nul\r\n'
-            '@set flag="Ht15"\r\n'
+            '@set flag="Ht15g25"\r\n'
             "@set vel=100\r\n"
             f"@set temp={note1_wav}\r\n"
             "@set params=100 0 !120 AA\r\n"
             f'@call %helper% "%oto%{sep}a.wav" C4 480@120+0 0 40 600 100 -300 0 10 0 100 100 0 0\r\n'
             "@if errorlevel 1 exit /b 1\r\n"
-            '@set flag="Ht15"\r\n'
+            '@set flag="Ht-20g-25"\r\n'
             "@set vel=100\r\n"
             f"@set temp={note2_wav}\r\n"
             "@set params=100 0 !120 AA\r\n"
@@ -836,9 +895,9 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
                 "output": out_wav_rel,
             }
             steps = [
-                [str(resamp_copied), str(in_wav), str(note1_wav), "C4", "100", "Ht15", "40", "600", "100", "-300", "100", "0", "!120", "AA"],
+                [str(resamp_copied), str(in_wav), str(note1_wav), "C4", "100", "Ht15g25", "40", "600", "100", "-300", "100", "0", "!120", "AA"],
                 [str(wavtool_copied), out_wav_rel, str(note1_wav), "0", "480@120+0", "0", "10", "0", "100", "100", "0", "0"],
-                [str(resamp_copied), str(in_wav), str(note2_wav), "D4", "100", "Ht15", "40", "600", "100", "-300", "100", "0", "!120", "AA"],
+                [str(resamp_copied), str(in_wav), str(note2_wav), "D4", "100", "Ht-20g-25", "40", "600", "100", "-300", "100", "0", "!120", "AA"],
                 [str(wavtool_copied), out_wav_rel, str(note2_wav), "0", "480@120+0", "0", "10", "0", "100", "100", "0", "0"],
             ]
             for idx, cmd in enumerate(steps, 1):
@@ -905,7 +964,13 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
         if not log_path.is_file():
             raise AssertionError(f"Expected managed log file missing: {log_path}")
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
-        if "Loaded vocoder" not in log_text or "Loaded HN-SEP" not in log_text:
+        if (
+            "Loaded vocoder" not in log_text
+            or "Loaded HN-SEP" not in log_text
+            or "Loaded Melos SustainCoart" not in log_text
+            or "Loaded Melos PitchFormant" not in log_text
+            or "Loaded Melos StyleAdapter" not in log_text
+        ):
             raise AssertionError(f"Managed server log incomplete:\n{log_text}")
 
         print(f"[smoke] Stage 3+4 passed (cold auto-launch + Hifisampler coexistence poisoning guard on port {smoke_port}):")
@@ -953,7 +1018,7 @@ def write_platform_summary_json(out_dir: Path, pkg_platform: str, assets: list[t
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Package Melos release archives and run isolated smoke tests.")
-    parser.add_argument("--version", default="v0.2.2", help="Release tag version (default: v0.2.2)")
+    parser.add_argument("--version", default="v0.4.0", help="Release tag version (default: v0.4.0)")
     parser.add_argument(
         "--platform",
         default=None,
@@ -991,6 +1056,12 @@ def main() -> None:
     args = parse_args()
     pkg_platform = args.platform or detect_default_platform()
     repo_root = args.repo_root.resolve()
+    cargo_ver = read_workspace_cargo_version(repo_root)
+    req_ver = args.version.lstrip("vV")
+    if cargo_ver and cargo_ver != req_ver:
+        raise SystemExit(
+            f"Version mismatch: --version={args.version!r} does not match rust/Cargo.toml version={cargo_ver!r}"
+        )
     ort_root = (args.ort_dir.resolve() if args.ort_dir else resolve_default_ort_root(repo_root))
     models_root = (args.models_root or repo_root).resolve()
     out_dir = (args.out_dir or (repo_root / "TestResults" / "release_build")).resolve()
@@ -998,6 +1069,8 @@ def main() -> None:
     aio_path, bins_path, meta = build_archives(
         repo_root, ort_root, models_root, out_dir, args.version, pkg_platform
     )
+    if not args.skip_smoke:
+        verify_bins_only_archive(bins_path, args.version, meta)
     smoke_summary = None if args.skip_smoke else run_isolated_smoke_test(aio_path, args.version, meta)
 
     melos_yaml = repo_root / "rust" / "melos.yaml"

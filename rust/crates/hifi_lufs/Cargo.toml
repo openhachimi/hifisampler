@@ -7,6 +7,7 @@ license.workspace = true
 description = "Clean-room ITU-R BS.1770-4 LUFS metering, envelope-aware normalization, and polyphase resampling"
 
 [dependencies]
+hifi_ivaldi.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

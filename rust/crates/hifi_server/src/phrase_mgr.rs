@@ -10,14 +10,15 @@ use hifi_core::wavtool::{
 };
 use hifi_dsp::{
     build_spliced_phrase_mel_and_f0, layout_phrase_timeline, mel_island_head_tail,
-    PhraseNoteMelSlice, PhraseTimelineItem,
+    PhraseNoteMelSlice, PhraseTimelineItem, PHRASE_PAD_FRAMES,
 };
 use hifi_effects::{
     apply_hg_growl_curve, apply_lf_vocal_fry_in_place, apply_lookahead_peak_limit,
-    apply_volume_and_peak_limit, gradient_1d_uniform, interp_1d_clamped, FryExcitationResult,
+    apply_neural_subharmonic_growl, apply_volume_and_peak_limit, gradient_1d_uniform,
+    interp_1d_clamped, FryExcitationResult,
 };
 use hifi_lufs::{compute_lufs_target_gain, LoudnessNormOptions};
-use ndarray::Array2;
+use ndarray::{Array2, ArrayView2};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
@@ -49,6 +50,9 @@ pub struct SidecarConfigFingerprint {
     pub origin_hop_size: u32,
     pub n_mels: u32,
     pub n_fft: u32,
+    /// Active engine mode bitmask (`bit0=loop_mode_cfg, bit1=neural_sustain, bit2=neural_style`)
+    /// stored in `flags_buf[3] >> 1` so toggling modes automatically invalidates stale sidecars.
+    pub mode_bits: u8,
 }
 
 impl Default for SidecarConfigFingerprint {
@@ -59,6 +63,7 @@ impl Default for SidecarConfigFingerprint {
             origin_hop_size: 128,
             n_mels: 128,
             n_fft: 2048,
+            mode_bits: 0,
         }
     }
 }
@@ -160,6 +165,13 @@ pub struct PreparedNote {
     pub hg: i32,
     pub fry_ctx: Option<FryExcitationResult>,
     pub fingerprint: SidecarConfigFingerprint,
+    /// Normalized 5D vocal style controls `[ht, ho, hr, hb_delta, hg]` for `StyleAdapterSession`.
+    pub style_ctrl: [f32; 5],
+    /// Normalized UTAU gender control `g / 100.0` in `[-1..1]` for `PitchFormantSession`.
+    pub gender_ctrl: f32,
+    pub anchor_start_sec: f64,
+    pub anchor_end_sec: f64,
+    pub sustain_edit_start_sec: Option<f64>,
 }
 
 /// Binary `MELOSNT2` sidecar serialization errors.
@@ -337,7 +349,8 @@ pub fn save_note_sidecar(path: &Path, note: &PreparedNote) -> Result<(), Sidecar
             None => 255,
             Some(v) => v.min(100),
         };
-        w.write_all(&[has_amod, has_fry, p_strength_tag, 0])?;
+        let v03_meta_flag: u8 = 1 | ((note.fingerprint.mode_bits & 0x7F) << 1);
+        w.write_all(&[has_amod, has_fry, p_strength_tag, v03_meta_flag])?;
 
         let mel_owned;
         let mel_slice = match note.mel_render.as_slice() {
@@ -368,6 +381,14 @@ pub fn save_note_sidecar(path: &Path, note: &PreparedNote) -> Result<(), Sidecar
             write_f64_slice(&mut w, &fry.fry_env)?;
             write_f64_slice(&mut w, &fry.f0_eff)?;
         }
+
+        // Trailing 48-byte Melos v0.3/v0.4 neural metadata block (`flags_buf[3] & 1 == 1`)
+        write_f32_slice(&mut w, &note.style_ctrl)?;
+        w.write_all(&note.anchor_start_sec.to_le_bytes())?;
+        w.write_all(&note.anchor_end_sec.to_le_bytes())?;
+        let sustain_tag = note.sustain_edit_start_sec.unwrap_or(-1.0);
+        w.write_all(&sustain_tag.to_le_bytes())?;
+        w.write_all(&note.gender_ctrl.to_le_bytes())?;
         w.flush()?;
     }
 
@@ -400,21 +421,14 @@ pub fn load_note_sidecar_with_fingerprint(
             "Unsupported version {version}"
         )));
     }
-    let fingerprint = SidecarConfigFingerprint {
+    let mut fingerprint = SidecarConfigFingerprint {
         sample_rate: read_u32_le(&mut r)?,
         hop_size: read_u32_le(&mut r)?,
         origin_hop_size: read_u32_le(&mut r)?,
         n_mels: read_u32_le(&mut r)?,
         n_fft: read_u32_le(&mut r)?,
+        mode_bits: 0,
     };
-    if let Some(exp) = expected_fp {
-        if fingerprint != exp {
-            return Err(SidecarError::Invalid(format!(
-                "Sidecar acoustic fingerprint {:?} does not match server config {:?}",
-                fingerprint, exp
-            )));
-        }
-    }
 
     let n_mels = read_u32_le(&mut r)? as usize;
     let n_frames = read_u32_le(&mut r)? as usize;
@@ -459,6 +473,16 @@ pub fn load_note_sidecar_with_fingerprint(
     r.read_exact(&mut flags_buf)?;
     let has_amod = flags_buf[0] != 0;
     let has_fry = flags_buf[1] != 0;
+    let has_v03_meta = (flags_buf[3] & 1) != 0;
+    fingerprint.mode_bits = (flags_buf[3] >> 1) & 0x7F;
+    if let Some(exp) = expected_fp {
+        if fingerprint != exp {
+            return Err(SidecarError::Invalid(format!(
+                "Sidecar acoustic fingerprint {:?} does not match server config {:?}",
+                fingerprint, exp
+            )));
+        }
+    }
     let p_strength = match flags_buf[2] {
         255 => None,
         v if v <= 100 => Some(v),
@@ -487,6 +511,13 @@ pub fn load_note_sidecar_with_fingerprint(
             if has_fry {
                 n.checked_add(20)
                     .and_then(|m| m.checked_add((n_frames as u64).saturating_mul(16)))
+            } else {
+                Some(n)
+            }
+        })
+        .and_then(|n| {
+            if has_v03_meta {
+                n.checked_add(44)
             } else {
                 Some(n)
             }
@@ -534,6 +565,46 @@ pub fn load_note_sidecar_with_fingerprint(
         None
     };
 
+    let (style_ctrl, gender_ctrl, anchor_start_sec, anchor_end_sec, sustain_edit_start_sec) =
+        if has_v03_meta {
+            let sc_vec = read_f32_vec(&mut r, 5)?;
+            let mut sc = [0.0_f32; 5];
+            sc.copy_from_slice(&sc_vec);
+            let a_s = read_f64_le(&mut r)?;
+            let a_e = read_f64_le(&mut r)?;
+            let sus_raw = read_f64_le(&mut r)?;
+            if !a_s.is_finite() || !a_e.is_finite() || !sus_raw.is_finite() {
+                return Err(SidecarError::Invalid(
+                    "Non-finite v0.3 neural bounds".into(),
+                ));
+            }
+            let g_ctrl = if file_len >= expected_bytes.saturating_add(4) {
+                let mut g_buf = [0u8; 4];
+                if r.read_exact(&mut g_buf).is_ok() {
+                    let g = f32::from_le_bytes(g_buf);
+                    if g.is_finite() {
+                        g.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let sus = (sus_raw >= 0.0).then_some(sus_raw);
+            (sc, g_ctrl, a_s, a_e, sus)
+        } else {
+            (
+                [0.0, 0.0, 0.0, 0.0, (hg.clamp(0, 100) as f32) / 100.0],
+                0.0,
+                new_start,
+                (new_start + 0.20).min(new_end),
+                None,
+            )
+        };
+
     Ok(Some(PreparedNote {
         mel_render: Arc::new(mel_render),
         f0_render,
@@ -552,6 +623,11 @@ pub fn load_note_sidecar_with_fingerprint(
         hg,
         fry_ctx,
         fingerprint,
+        style_ctrl,
+        gender_ctrl,
+        anchor_start_sec,
+        anchor_end_sec,
+        sustain_edit_start_sec,
     }))
 }
 
@@ -984,6 +1060,27 @@ fn compute_a_mod_frame_gains(
     )
 }
 
+pub type PhraseStyleAdapterFn<'a> = &'a mut dyn FnMut(
+    ArrayView2<f32>,
+    &[f32],
+    ArrayView2<f32>,
+)
+    -> Result<(Array2<f32>, Array2<f32>), String>;
+
+pub type PhraseSustainCoartFn<'a> =
+    &'a mut dyn FnMut(ArrayView2<f32>, &[f32], &[f32], &[f32]) -> Result<Array2<f32>, String>;
+
+pub type PhrasePitchFormantFn<'a> =
+    &'a mut dyn FnMut(ArrayView2<f32>, &[f32], &[f32]) -> Result<Array2<f32>, String>;
+
+/// Optional Melos v0.4 phrase-level neural Mel processors (`PitchFormant`, `SustainCoart`, `StyleAdapter`).
+#[derive(Default)]
+pub struct PhraseNeuralHooks<'a> {
+    pub pitch_formant: Option<PhrasePitchFormantFn<'a>>,
+    pub style_adapter: Option<PhraseStyleAdapterFn<'a>>,
+    pub sustain_coart: Option<PhraseSustainCoartFn<'a>>,
+}
+
 /// Executes single-Vocoder-pass continuous Mel+F0 synthesis and sample-accurate post-processing
 /// across a complete sequence of `PhraseStepRecord`s.
 pub fn synthesize_phrase_steps<F>(
@@ -993,6 +1090,34 @@ pub fn synthesize_phrase_steps<F>(
     sample_rate: u32,
     peak_limit: f64,
     lufs_cfg: PhraseLufsConfig,
+    run_vocoder: F,
+) -> Result<PhraseRenderResult, String>
+where
+    F: FnOnce(&Array2<f32>, &[f32]) -> Result<Vec<f32>, String>,
+{
+    synthesize_phrase_steps_with_neural(
+        steps,
+        n_mels,
+        hop_size,
+        sample_rate,
+        peak_limit,
+        lufs_cfg,
+        PhraseNeuralHooks::default(),
+        run_vocoder,
+    )
+}
+
+/// Executes continuous phrase synthesis with optional Melos v0.3 neural `StyleAdapter` and
+/// 4-step `SustainCoart` Rectified-Flow refinement before the single vocoder pass.
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_phrase_steps_with_neural<F>(
+    steps: &[PhraseStepRecord],
+    n_mels: usize,
+    hop_size: usize,
+    sample_rate: u32,
+    peak_limit: f64,
+    lufs_cfg: PhraseLufsConfig,
+    mut neural_hooks: PhraseNeuralHooks<'_>,
     run_vocoder: F,
 ) -> Result<PhraseRenderResult, String>
 where
@@ -1013,6 +1138,11 @@ where
                     scale: prepared.scale,
                     p_gain: prepared.p_gain,
                     volume: prepared.volume,
+                    style_ctrl: prepared.style_ctrl,
+                    gender_ctrl: prepared.gender_ctrl,
+                    anchor_start_sec: prepared.anchor_start_sec,
+                    anchor_end_sec: prepared.anchor_end_sec,
+                    sustain_edit_start_sec: prepared.sustain_edit_start_sec,
                 }));
             }
             PhraseStepKind::DirectAudio { .. } | PhraseStepKind::PreRenderedAudio { .. } => {
@@ -1047,8 +1177,116 @@ where
     let total_samples = layout.total_samples;
     let sr_f = sample_rate.max(1) as f64;
     let thop_sec = (hop_size as f64) / sr_f;
+    let mut neural_growl_active: Option<(Vec<f32>, Array2<f32>)> = None;
     let mut render = match build_spliced_phrase_mel_and_f0(&layout, n_mels, hop_size, sample_rate) {
-        Some(spliced) => {
+        Some(mut spliced) => {
+            let expected_cols = spliced.f0.len();
+            let mut ran_sustain = false;
+
+            // 0. Run `PitchFormant` FIRST to align source harmonic comb onto `f0_target` and apply
+            //    sibilant-safe nonlinear vocal-tract gender shifting (`g`) before sustain & style!
+            if let Some(pf_fn) = neural_hooks.pitch_formant.as_mut() {
+                match pf_fn(spliced.mel.view(), &spliced.f0, &spliced.gender_ctrl) {
+                    Ok(aligned)
+                        if aligned.dim() == (n_mels, expected_cols)
+                            && aligned.iter().all(|v| v.is_finite()) =>
+                    {
+                        spliced.mel = aligned;
+                    }
+                    Ok(aligned) => {
+                        tracing::warn!(
+                            "Phrase PitchFormant returned invalid shape {:?} (expected ({n_mels}, {expected_cols})) or non-finite; falling back to input Mel",
+                            aligned.dim()
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Phrase PitchFormant failed ({err}); falling back to input Mel"
+                        );
+                    }
+                }
+            }
+
+            // 1. Run `SustainCoart` SECOND on pitch/formant-aligned neutral Mel so 8-15s sustained tails and
+            //    cross-note coarticulation transitions never wash out `StyleAdapter`'s `Ht/Ho/Hr/HG`!
+            if let Some(refine_fn) = neural_hooks.sustain_coart.as_mut() {
+                if spliced.edit_mask.iter().any(|&m| m > 1e-4) {
+                    match refine_fn(
+                        spliced.mel.view(),
+                        &spliced.f0,
+                        &spliced.edit_mask,
+                        &spliced.anchor_mask,
+                    ) {
+                        Ok(refined)
+                            if refined.dim() == (n_mels, expected_cols)
+                                && refined.iter().all(|v| v.is_finite()) =>
+                        {
+                            spliced.mel = refined;
+                            ran_sustain = true;
+                        }
+                        Ok(refined) => {
+                            tracing::warn!(
+                                "Phrase SustainCoart returned invalid shape {:?} (expected ({n_mels}, {expected_cols})) or non-finite; falling back to coarse phrase Mel",
+                                refined.dim()
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Phrase SustainCoart failed ({err}); falling back to coarse phrase Mel"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 2. Run `StyleAdapter` SECOND so vocal tension/openness/ring/growl apply uniformly across
+            //    the entire sustained phrase and `growl_sub` aligns 1:1 with the final refined Mel!
+            let mut pending_growl_sub: Option<Array2<f32>> = None;
+            if let Some(adapt_fn) = neural_hooks.style_adapter.as_mut() {
+                if spliced.style_ctrl.iter().any(|&v| v.abs() > 1e-4) {
+                    match adapt_fn(spliced.mel.view(), &spliced.f0, spliced.style_ctrl.view()) {
+                        Ok((mel_styled, growl_sub))
+                            if mel_styled.dim() == (n_mels, expected_cols)
+                                && mel_styled.iter().all(|v| v.is_finite()) =>
+                        {
+                            spliced.mel = mel_styled;
+                            pending_growl_sub = Some(growl_sub);
+                        }
+                        Ok((mel_styled, _)) => {
+                            tracing::warn!(
+                                "Phrase StyleAdapter returned invalid shape {:?} (expected ({n_mels}, {expected_cols})) or non-finite; falling back to unstyled phrase Mel",
+                                mel_styled.dim()
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Phrase StyleAdapter failed ({err}); falling back to unstyled phrase Mel"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 3. Inject deterministic, zero-mean (<1e-6 cents) physiological 1/f vocal-fold micro-wander
+            //    & coupled breath/glottal shimmer on sustained runs right before PC-NSF-HiFiGAN!
+            if ran_sustain {
+                hifi_onnx::apply_physiological_sustain_vitality(
+                    &mut spliced.mel,
+                    &mut spliced.f0,
+                    &spliced.edit_mask,
+                );
+            }
+
+            if let Some(growl_sub) = pending_growl_sub {
+                let pad = PHRASE_PAD_FRAMES;
+                let act = spliced.active_frames;
+                if pad + act <= spliced.f0.len() && pad + act <= growl_sub.ncols() {
+                    let f0_act = spliced.f0[pad..pad + act].to_vec();
+                    let gr_act = growl_sub.slice(ndarray::s![.., pad..pad + act]).to_owned();
+                    neural_growl_active = Some((f0_act, gr_act));
+                }
+            }
+
             let wav_padded = run_vocoder(&spliced.mel, &spliced.f0)?;
             let mut buf = vec![0.0_f32; total_samples];
             if spliced.crop_start < wav_padded.len() {
@@ -1128,34 +1366,50 @@ where
         matches!(&step.kind, PhraseStepKind::MelNote { prepared, .. } if prepared.hg > 0)
     });
     if any_hg {
-        let mut hg_num = vec![0.0_f64; total_samples];
-        let mut hg_den = vec![0.0_f64; total_samples];
-        for &span_idx in &mel_span_indices {
-            let span = &layout.spans[span_idx];
-            let PhraseStepKind::MelNote { prepared, .. } = &steps[span.item_index].kind else {
-                continue;
-            };
-            let strength = (prepared.hg.clamp(0, 100) as f64) / 100.0;
-            let (is_head, is_tail) = island_flags.get(&span_idx).copied().unwrap_or((true, true));
-            let s0 = span.start_sample.min(total_samples);
-            let s1 = span.end_sample.min(total_samples);
-            for dst in s0..s1 {
-                let pos_ms = ((dst - span.start_sample) as f64) * 1000.0 / sr_f;
-                let w = span
-                    .envelope
-                    .evaluate_mel_blend_weight(pos_ms, span.dur_ms, is_head, is_tail)
-                    .max(1e-6);
-                hg_num[dst] += strength * w;
-                hg_den[dst] += w;
+        if let Some((ref f0_act, ref gr_act)) = neural_growl_active {
+            let g2: Vec<f32> = gr_act.row(0).to_vec();
+            let g3: Vec<f32> = gr_act.row(1).to_vec();
+            let gam: Vec<f32> = gr_act.row(2).to_vec();
+            render = apply_neural_subharmonic_growl(
+                &render,
+                sample_rate,
+                hop_size,
+                f0_act,
+                &g2,
+                &g3,
+                &gam,
+            );
+        } else {
+            let mut hg_num = vec![0.0_f64; total_samples];
+            let mut hg_den = vec![0.0_f64; total_samples];
+            for &span_idx in &mel_span_indices {
+                let span = &layout.spans[span_idx];
+                let PhraseStepKind::MelNote { prepared, .. } = &steps[span.item_index].kind else {
+                    continue;
+                };
+                let strength = (prepared.hg.clamp(0, 100) as f64) / 100.0;
+                let (is_head, is_tail) =
+                    island_flags.get(&span_idx).copied().unwrap_or((true, true));
+                let s0 = span.start_sample.min(total_samples);
+                let s1 = span.end_sample.min(total_samples);
+                for dst in s0..s1 {
+                    let pos_ms = ((dst - span.start_sample) as f64) * 1000.0 / sr_f;
+                    let w = span
+                        .envelope
+                        .evaluate_mel_blend_weight(pos_ms, span.dur_ms, is_head, is_tail)
+                        .max(1e-6);
+                    hg_num[dst] += strength * w;
+                    hg_den[dst] += w;
+                }
             }
-        }
-        let mut strength_curve = vec![0.0_f32; total_samples];
-        for i in 0..total_samples {
-            if hg_den[i] > 0.0 {
-                strength_curve[i] = (hg_num[i] / hg_den[i]).clamp(0.0, 1.0) as f32;
+            let mut strength_curve = vec![0.0_f32; total_samples];
+            for i in 0..total_samples {
+                if hg_den[i] > 0.0 {
+                    strength_curve[i] = (hg_num[i] / hg_den[i]).clamp(0.0, 1.0) as f32;
+                }
             }
+            render = apply_hg_growl_curve(&render, sample_rate, &strength_curve);
         }
-        render = apply_hg_growl_curve(&render, sample_rate, &strength_curve);
     }
 
     // 3. Per-span post-vocoder `P`-flag LUFS normalization gain (measured on each note's
@@ -1637,6 +1891,11 @@ mod tests {
                 seed: 777,
             }),
             fingerprint: SidecarConfigFingerprint::default(),
+            style_ctrl: [0.25, -0.1, 0.4, 0.0, 0.15],
+            gender_ctrl: 0.20,
+            anchor_start_sec: 0.02,
+            anchor_end_sec: 0.12,
+            sustain_edit_start_sec: Some(0.11),
         };
 
         save_note_sidecar(&sidecar_path, &note).unwrap();

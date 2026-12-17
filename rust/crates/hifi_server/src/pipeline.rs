@@ -4,10 +4,10 @@ use crate::config::ServerConfig;
 use crate::phrase_mgr::{
     cleanup_legacy_whd_dat, compute_resampler_args_hash, is_melos_stub_wav,
     is_sidecar_fresh_for_wav, load_note_sidecar_with_fingerprint, normalize_path_key,
-    note_sidecar_path, save_note_sidecar, synthesize_phrase_steps, write_stub_wav, NotePrepCache,
-    PhraseBatchRequest, PhraseLufsConfig, PhraseRenderResult, PhraseSessionStore, PhraseStepKind,
-    PhraseStepRecord, PreparedNote, SidecarConfigFingerprint, WavtoolStepRequest,
-    MAX_PHRASE_DURATION_MS,
+    note_sidecar_path, save_note_sidecar, synthesize_phrase_steps_with_neural, write_stub_wav,
+    NotePrepCache, PhraseBatchRequest, PhraseLufsConfig, PhraseNeuralHooks, PhraseRenderResult,
+    PhraseSessionStore, PhraseStepKind, PhraseStepRecord, PreparedNote, SidecarConfigFingerprint,
+    WavtoolStepRequest, MAX_PHRASE_DURATION_MS,
 };
 use crate::resampler::{
     build_feature_cache_path, OnnxRunner, ResampleEngine, ResampleError, ResampleJob,
@@ -24,10 +24,12 @@ use hifi_dsp::{
     MelSpectrogram, ResampleTimeParams, TensionConfig,
 };
 use hifi_effects::{
-    apply_amplitude_modulation, apply_hg_growl, apply_lf_vocal_fry_in_place, apply_scale_inverse,
-    apply_volume_and_peak_limit, peak_abs, prepare_vocal_fry_excitation, VocalFryInput,
+    apply_amplitude_modulation, apply_hg_growl, apply_lf_vocal_fry_in_place,
+    apply_neural_subharmonic_growl, apply_scale_inverse, apply_volume_and_peak_limit, peak_abs,
+    prepare_vocal_fry_excitation, VocalFryInput,
 };
 use hifi_lufs::{loudness_norm_fast, LoudnessNormOptions};
+use ndarray::Array2;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
@@ -281,12 +283,20 @@ impl RealResampleEngine {
 
     #[inline]
     fn sidecar_fingerprint(&self) -> SidecarConfigFingerprint {
+        let style_on = self.config.neural_style_adapter && self.onnx.has_style_adapter();
+        let sustain_on = self.neural_sustain_enabled();
+        let pf_on = self.neural_pitch_formant_enabled();
+        let mode_bits = (self.config.loop_mode as u8)
+            | ((sustain_on as u8) << 1)
+            | ((style_on as u8) << 2)
+            | ((pf_on as u8) << 3);
         SidecarConfigFingerprint {
             sample_rate: self.config.sample_rate,
             hop_size: self.config.hop_size as u32,
             origin_hop_size: self.config.origin_hop_size as u32,
             n_mels: self.config.n_mels as u32,
             n_fft: self.config.n_fft as u32,
+            mode_bits,
         }
     }
 
@@ -296,6 +306,39 @@ impl RealResampleEngine {
             wave_norm: self.config.wave_norm,
             trim_silence: self.config.trim_silence,
             silence_threshold: self.config.silence_threshold as f64,
+        }
+    }
+
+    #[inline]
+    fn neural_style_for_flags(&self, _flags: &UtauFlags) -> bool {
+        self.config.neural_style_adapter && self.onnx.has_style_adapter()
+    }
+
+    #[inline]
+    fn neural_sustain_enabled(&self) -> bool {
+        self.config.neural_sustain_coart && self.onnx.has_sustain_coart()
+    }
+
+    #[inline]
+    fn neural_pitch_formant_enabled(&self) -> bool {
+        self.config.neural_pitch_formant && self.onnx.has_pitch_formant()
+    }
+
+    #[inline]
+    fn build_note_style_ctrl(&self, flags: &UtauFlags) -> [f32; 5] {
+        if self.neural_style_for_flags(flags) {
+            // Preserve dedicated 24-MB `HN-SEP` complex STFT harmonic/breath separation for `Hb`/`Hv`
+            // (already applied during `get_features`), while routing `Ht`, `Ho`, `Hr`, and `HG` through
+            // `StyleAdapterSession` at the target sung `f0_hz`!
+            [
+                (flags.ht() as f32 / 100.0).clamp(-1.0, 1.0),
+                (flags.ho() as f32 / 100.0).clamp(-1.0, 1.0),
+                (flags.hr() as f32 / 100.0).clamp(-1.0, 1.0),
+                0.0,
+                (flags.hg().max(0) as f32 / 100.0).clamp(0.0, 1.0),
+            ]
+        } else {
+            [0.0; 5]
         }
     }
 
@@ -334,8 +377,39 @@ impl RealResampleEngine {
         &self,
         job: &ResampleJob,
     ) -> Result<(Arc<CachedFeatures>, bool, bool, usize), ResampleError> {
-        let features_path = build_feature_cache_path(&job.in_file, &job.flags);
-        let force_generate = job.flags.force_generate();
+        // When `MelosStyleAdapterNet` and/or `MelosPitchFormantNet` are active, Ht/Ho/Hr/HG and `g`
+        // are applied post-cache in Mel domain at target `f0_hz` (collapsing `.melos.bin` storage
+        // to a single neutral base cache while keeping full 1025-bin `HN-SEP` for `Hb/Hv`)!
+        let style_on = self.neural_style_for_flags(&job.flags);
+        let pf_on = self.neural_pitch_formant_enabled();
+        let neutral_flags_owned: Option<UtauFlags> = (style_on || pf_on).then(|| {
+            let g_flag = if pf_on { 0 } else { job.flags.gender() };
+            let hb = job.flags.hb();
+            let hv = job.flags.hv();
+            let ht = if style_on { 0 } else { job.flags.ht() };
+            let ho = if style_on { 0 } else { job.flags.ho() };
+            let hr = if style_on { 0 } else { job.flags.hr() };
+            let force_tag = if job.flags.force_generate() { "G" } else { "" };
+            let mut s = String::new();
+            if hb != 100 || hv != 100 {
+                s.push_str(&format!("Hb{hb}Hv{hv}"));
+            }
+            if ht != 0 {
+                s.push_str(&format!("Ht{ht}"));
+            }
+            if ho != 0 {
+                s.push_str(&format!("Ho{ho}"));
+            }
+            if hr != 0 {
+                s.push_str(&format!("Hr{hr}"));
+            }
+            s.push_str(&format!("g{g_flag}{force_tag}"));
+            UtauFlags::parse(&s)
+        });
+        let eff_flags: &UtauFlags = neutral_flags_owned.as_ref().unwrap_or(&job.flags);
+
+        let features_path = build_feature_cache_path(&job.in_file, eff_flags);
+        let force_generate = eff_flags.force_generate();
         let lock = self.cache_manager.get_lock(&features_path);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -360,15 +434,15 @@ impl RealResampleEngine {
         let input_samples = raw_wave.len();
         let mut wave: Cow<'_, [f32]> = Cow::Borrowed(raw_wave);
 
-        let breath = job.flags.hb();
-        let voicing = job.flags.hv();
-        let tension = job.flags.ht();
-        let openness = job.flags.ho();
-        let singer_formant = job.flags.hr();
-        let gender = job.flags.gender();
+        let breath = eff_flags.hb();
+        let voicing = eff_flags.hv();
+        let tension = eff_flags.ht();
+        let openness = eff_flags.ho();
+        let singer_formant = eff_flags.hr();
+        let gender = eff_flags.gender();
         let mut hnsep_cache_hit = false;
 
-        if Self::needs_hnsep(&job.flags) {
+        if Self::needs_hnsep(eff_flags) {
             let hnsep_path = hnsep_disk_cache_path(&job.in_file);
             let hlock = self.cache_manager.get_lock(&hnsep_path);
             let harmonic: Arc<Vec<f32>> = {
@@ -497,7 +571,10 @@ impl RealResampleEngine {
             hop_size: self.config.hop_size,
             origin_hop_size: self.config.origin_hop_size,
             fill: self.config.fill,
-            loop_mode: self.config.loop_mode || job.flags.he_loop(),
+            // When `SustainCoartSession` is active, feed clean linear-stretched vowel formants
+            // instead of mechanical ping-pong reversals unless the note explicitly requests `He` loop!
+            loop_mode: (self.config.loop_mode && !self.neural_sustain_enabled())
+                || job.flags.he_loop(),
             base_pitch_midi: job.pitch_midi,
             velocity: job.velocity,
             offset_ms: job.offset_ms,
@@ -507,6 +584,7 @@ impl RealResampleEngine {
             t_flag: job.flags.t_flag() as f64,
             tempo: job.tempo,
             modulation: job.modulation,
+            neural_sweet_spot: self.neural_sustain_enabled() && !job.flags.he_loop(),
         };
 
         let resampled =
@@ -577,6 +655,19 @@ impl RealResampleEngine {
             hg: job.flags.hg(),
             fry_ctx,
             fingerprint: self.sidecar_fingerprint(),
+            style_ctrl: self.build_note_style_ctrl(&job.flags),
+            gender_ctrl: if self.neural_pitch_formant_enabled() {
+                (job.flags.gender() as f32 / 100.0).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            },
+            anchor_start_sec: resampled.anchor_start_sec,
+            anchor_end_sec: resampled.anchor_end_sec,
+            sustain_edit_start_sec: if job.flags.he_loop() {
+                None
+            } else {
+                resampled.sustain_edit_start_sec
+            },
         })
     }
 
@@ -588,9 +679,134 @@ impl RealResampleEngine {
         let mut prepared = self.build_prepared_note(job, features)?;
 
         let t_synth0 = Instant::now();
-        let wav_con = self
-            .onnx
-            .run_vocoder(prepared.mel_render.view(), &prepared.f0_render)?;
+        let n_frames = prepared.mel_render.ncols();
+        let mut mel_work: Cow<'_, Array2<f32>> = Cow::Borrowed(prepared.mel_render.as_ref());
+        let mut f0_work: Vec<f32> = if prepared.f0_render.len() == n_frames {
+            prepared.f0_render.clone()
+        } else {
+            let mut v = vec![0.0_f32; n_frames];
+            let copy_n = prepared.f0_render.len().min(n_frames);
+            v[..copy_n].copy_from_slice(&prepared.f0_render[..copy_n]);
+            v
+        };
+        let mut single_growl_sub: Option<Array2<f32>> = None;
+        let mut single_edit_mask: Option<Vec<f32>> = None;
+
+        // 0. Run Single-Note Scheme-2 `PitchFormantSession` FIRST to re-align wide pitch-shift
+        //    harmonic combs onto `f0_work` and apply sibilant-safe nonlinear `g` formant shifts!
+        if self.neural_pitch_formant_enabled() && n_frames > 0 {
+            let g_vec = vec![prepared.gender_ctrl; n_frames];
+            match self
+                .onnx
+                .run_pitch_formant(mel_work.view(), &f0_work, &g_vec)
+            {
+                Ok(aligned) => {
+                    mel_work = Cow::Owned(aligned);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Single-note PitchFormant fallback to base Mel ({n_frames} frames): {err}"
+                    );
+                }
+            }
+        }
+
+        // 1. Run Single-Note Scheme-1 `SustainCoartSession` SECOND on neutral Mel (before StyleAdapter
+        //    so 8-15s sustained tails never wash out `Ht/Ho/Hr/HG` vocal style flags!)
+        if self.neural_sustain_enabled() && prepared.t_mel.len() == n_frames && n_frames > 0 {
+            if let Some(edit_s) = prepared.sustain_edit_start_sec {
+                let mut raw_edit = vec![0.0_f32; n_frames];
+                for (j, &tm) in prepared.t_mel.iter().enumerate() {
+                    if tm >= edit_s && tm <= prepared.new_end && f0_work[j] >= 45.0 {
+                        raw_edit[j] = 1.0;
+                    }
+                }
+                if raw_edit.iter().any(|&m| m > 0.5) {
+                    const HANN_7: [f32; 7] =
+                        [0.0, 0.0732233, 0.25, 0.3535534, 0.25, 0.0732233, 0.0];
+                    let mut edit_mask = vec![0.0_f32; n_frames];
+                    let mut anchor_mask = vec![0.0_f32; n_frames];
+                    for (j, &tm) in prepared.t_mel.iter().enumerate() {
+                        let mut sm = 0.0_f32;
+                        for (k, &hk) in HANN_7.iter().enumerate() {
+                            let idx = (j as isize + k as isize - 3).clamp(0, n_frames as isize - 1)
+                                as usize;
+                            sm += raw_edit[idx] * hk;
+                        }
+                        edit_mask[j] = (raw_edit[j] * 0.85).max(sm).clamp(0.0, 1.0);
+                        if f0_work[j] >= 45.0
+                            && edit_mask[j] < 0.03
+                            && tm >= prepared.anchor_start_sec
+                            && tm <= prepared.anchor_end_sec + 0.008
+                        {
+                            anchor_mask[j] = 1.0;
+                        }
+                    }
+                    if !anchor_mask.iter().any(|&a| a > 0.5) {
+                        for (j, &tm) in prepared.t_mel.iter().enumerate() {
+                            if f0_work[j] >= 45.0
+                                && edit_mask[j] < 0.03
+                                && tm >= prepared.anchor_start_sec
+                            {
+                                anchor_mask[j] = 1.0;
+                            }
+                        }
+                    }
+                    match self.onnx.run_sustain_coart(
+                        mel_work.view(),
+                        &f0_work,
+                        &edit_mask,
+                        &anchor_mask,
+                    ) {
+                        Ok(refined) => {
+                            mel_work = Cow::Owned(refined);
+                            single_edit_mask = Some(edit_mask);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Single-note SustainCoart fallback to coarse Mel ({n_frames} frames): {err}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Run Single-Note Scheme-3 `StyleAdapterSession` SECOND so `Ht/Ho/Hr/HG` apply uniformly
+        //    across the entire sustained note and `growl_sub` aligns 1:1 with the final Mel!
+        if self.config.neural_style_adapter
+            && self.onnx.has_style_adapter()
+            && prepared.style_ctrl.iter().any(|&v| v.abs() > 1e-4)
+            && n_frames > 0
+        {
+            let mut ctrl_mat = Array2::<f32>::zeros((5, n_frames));
+            for (r, &v) in prepared.style_ctrl.iter().enumerate() {
+                ctrl_mat.row_mut(r).fill(v);
+            }
+            match self
+                .onnx
+                .run_style_adapter(mel_work.view(), &f0_work, ctrl_mat.view())
+            {
+                Ok((styled, gr_sub)) => {
+                    mel_work = Cow::Owned(styled);
+                    if prepared.hg > 0 {
+                        single_growl_sub = Some(gr_sub);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Single-note StyleAdapter fallback to unstyled Mel ({n_frames} frames): {err}"
+                    );
+                }
+            }
+        }
+
+        // 3. Inject deterministic, zero-mean physiological 1/f micro-wander & breath/glottal shimmer
+        if let Some(ref em) = single_edit_mask {
+            hifi_onnx::apply_physiological_sustain_vitality(mel_work.to_mut(), &mut f0_work, em);
+        }
+
+        let wav_con = self.onnx.run_vocoder(mel_work.view(), &f0_work)?;
 
         let mut render = if wav_con.is_empty() {
             Vec::new()
@@ -618,7 +834,32 @@ impl RealResampleEngine {
         apply_scale_inverse(&mut render, features.scale);
 
         if prepared.hg > 0 {
-            render = apply_hg_growl(&render, self.config.sample_rate, prepared.hg);
+            if let Some(ref gr_sub) = single_growl_sub {
+                let f_lo = (prepared.cut_l / self.config.hop_size).min(n_frames);
+                let f_hi = prepared
+                    .cut_r
+                    .div_ceil(self.config.hop_size)
+                    .clamp(f_lo, n_frames);
+                if f_hi > f_lo {
+                    let f0_sl = &f0_work[f_lo..f_hi];
+                    let g2: Vec<f32> = gr_sub.slice(ndarray::s![0, f_lo..f_hi]).to_vec();
+                    let g3: Vec<f32> = gr_sub.slice(ndarray::s![1, f_lo..f_hi]).to_vec();
+                    let gam: Vec<f32> = gr_sub.slice(ndarray::s![2, f_lo..f_hi]).to_vec();
+                    render = apply_neural_subharmonic_growl(
+                        &render,
+                        self.config.sample_rate,
+                        self.config.hop_size,
+                        f0_sl,
+                        &g2,
+                        &g3,
+                        &gam,
+                    );
+                } else {
+                    render = apply_hg_growl(&render, self.config.sample_rate, prepared.hg);
+                }
+            } else {
+                render = apply_hg_growl(&render, self.config.sample_rate, prepared.hg);
+            }
         }
 
         if self.config.wave_norm {
@@ -808,27 +1049,83 @@ impl RealResampleEngine {
         output_path: &Path,
         steps: &[PhraseStepRecord],
     ) -> Result<(usize, f64, f64), ResampleError> {
-        let mut synthesis_ms = 0.0_f64;
+        let mut pf_ms = 0.0_f64;
+        let mut style_ms = 0.0_f64;
+        let mut sustain_ms = 0.0_f64;
+        let mut voc_ms = 0.0_f64;
         let t_post_total0 = Instant::now();
 
-        let rendered = synthesize_phrase_steps(
+        let use_pf = self.neural_pitch_formant_enabled();
+        let use_style = self.config.neural_style_adapter && self.onnx.has_style_adapter();
+        let use_sustain = self.neural_sustain_enabled();
+
+        let mut pf_cb = |mel: ndarray::ArrayView2<f32>,
+                         f0: &[f32],
+                         g_ctrl: &[f32]|
+         -> Result<Array2<f32>, String> {
+            let t0 = Instant::now();
+            let res = self
+                .onnx
+                .run_pitch_formant(mel, f0, g_ctrl)
+                .map_err(|e| e.to_string())?;
+            pf_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            Ok(res)
+        };
+
+        let mut style_cb = |mel: ndarray::ArrayView2<f32>,
+                            f0: &[f32],
+                            ctrl: ndarray::ArrayView2<f32>|
+         -> Result<(Array2<f32>, Array2<f32>), String> {
+            let t0 = Instant::now();
+            let res = self
+                .onnx
+                .run_style_adapter(mel, f0, ctrl)
+                .map_err(|e| e.to_string())?;
+            style_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            Ok(res)
+        };
+
+        let mut sustain_cb = |mel: ndarray::ArrayView2<f32>,
+                              f0: &[f32],
+                              edit_m: &[f32],
+                              anc_m: &[f32]|
+         -> Result<Array2<f32>, String> {
+            let t0 = Instant::now();
+            let res = self
+                .onnx
+                .run_sustain_coart(mel, f0, edit_m, anc_m)
+                .map_err(|e| e.to_string())?;
+            sustain_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            Ok(res)
+        };
+
+        let hooks = PhraseNeuralHooks {
+            pitch_formant: use_pf.then_some(&mut pf_cb as _),
+            style_adapter: use_style.then_some(&mut style_cb as _),
+            sustain_coart: use_sustain.then_some(&mut sustain_cb as _),
+        };
+
+        let rendered = synthesize_phrase_steps_with_neural(
             steps,
             self.config.n_mels,
             self.config.hop_size,
             self.config.sample_rate,
             self.config.peak_limit as f64,
             self.phrase_lufs_config(),
+            hooks,
             |mel, f0| {
                 let t0 = Instant::now();
                 let wav = self
                     .onnx
                     .run_vocoder(mel.view(), f0)
                     .map_err(|e| e.to_string())?;
-                synthesis_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                voc_ms += t0.elapsed().as_secs_f64() * 1000.0;
                 Ok(wav)
             },
         )
         .map_err(ResampleError::Internal)?;
+
+        let synthesis_ms = pf_ms + style_ms + sustain_ms + voc_ms;
 
         let total_elapsed_ms = t_post_total0.elapsed().as_secs_f64() * 1000.0;
         let postprocess_ms = (total_elapsed_ms - synthesis_ms).max(0.0);

@@ -1,6 +1,8 @@
 use hifi_onnx::{
     DevicePreference as OnnxDevicePreference, ExecutionProvider, HnsepSession, OnnxError,
-    SessionConfig, VocoderSession, DEFAULT_HNSEP_ONNX_PATHS, DEFAULT_VOCODER_ONNX_PATH,
+    PitchFormantSession, SessionConfig, StyleAdapterSession, SustainCoartSession, VocoderSession,
+    DEFAULT_HNSEP_ONNX_PATHS, DEFAULT_PITCH_FORMANT_ONNX_PATHS, DEFAULT_STYLE_ADAPTER_ONNX_PATHS,
+    DEFAULT_SUSTAIN_COART_ONNX_PATHS, DEFAULT_VOCODER_ONNX_PATH,
 };
 use hifi_server::config::{
     resolve_asset_path, DevicePreference as ServerDevicePreference, ServerConfig,
@@ -8,7 +10,7 @@ use hifi_server::config::{
 use hifi_server::pipeline::RealResampleEngine;
 use hifi_server::resampler::{OnnxRunner, ResampleError};
 use hifi_server::run_server_with_factory;
-use ndarray::{Array4, ArrayView2};
+use ndarray::{Array2, Array4, ArrayView2};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -16,10 +18,16 @@ use std::time::Instant;
 struct RealOnnxRunner {
     vocoder: RwLock<VocoderSession>,
     hnsep: Option<RwLock<HnsepSession>>,
+    sustain_coart: Option<RwLock<SustainCoartSession>>,
+    pitch_formant: Option<RwLock<PitchFormantSession>>,
+    style_adapter: Option<RwLock<StyleAdapterSession>>,
     cpu_session_cfg: SessionConfig,
     server_root: PathBuf,
     vocoder_path: String,
     hnsep_model_path: String,
+    sustain_coart_path: String,
+    pitch_formant_path: String,
+    style_adapter_path: String,
 }
 
 impl RealOnnxRunner {
@@ -126,19 +134,82 @@ impl RealOnnxRunner {
             Some(sep)
         };
 
+        let neural_pref = cfg
+            .neural_device_preference
+            .unwrap_or(cfg.device_preference);
+        let neural_session_cfg = SessionConfig {
+            device: map_device_preference(neural_pref),
+            workers_hint: http_workers,
+            ..SessionConfig::default()
+        };
+
+        let sustain_coart = load_optional_neural_session::<SustainCoartSession>(
+            &OptionalNeuralSpec {
+                kind: "SustainCoart",
+                fallback_desc: "mechanical sustain/overlap DSP",
+                enabled: cfg.neural_sustain_coart,
+                configured: &cfg.sustain_coart_path,
+                default_rels: DEFAULT_SUSTAIN_COART_ONNX_PATHS,
+            },
+            server_root,
+            &neural_session_cfg,
+            &cpu_session_cfg,
+        );
+
+        let pitch_formant = load_optional_neural_session::<PitchFormantSession>(
+            &OptionalNeuralSpec {
+                kind: "PitchFormant",
+                fallback_desc: "analytical n_fft gender DSP",
+                enabled: cfg.neural_pitch_formant,
+                configured: &cfg.pitch_formant_path,
+                default_rels: DEFAULT_PITCH_FORMANT_ONNX_PATHS,
+            },
+            server_root,
+            &neural_session_cfg,
+            &cpu_session_cfg,
+        );
+
+        let style_adapter = load_optional_neural_session::<StyleAdapterSession>(
+            &OptionalNeuralSpec {
+                kind: "StyleAdapter",
+                fallback_desc: "analytical LF/Klatt DSP",
+                enabled: cfg.neural_style_adapter,
+                configured: &cfg.style_adapter_path,
+                default_rels: DEFAULT_STYLE_ADAPTER_ONNX_PATHS,
+            },
+            server_root,
+            &neural_session_cfg,
+            &cpu_session_cfg,
+        );
+
         let directml_active = matches!(vocoder.execution_provider(), ExecutionProvider::DirectMl)
             || hnsep
                 .as_ref()
-                .is_some_and(|h| matches!(h.execution_provider(), ExecutionProvider::DirectMl));
+                .is_some_and(|h| matches!(h.execution_provider(), ExecutionProvider::DirectMl))
+            || sustain_coart
+                .as_ref()
+                .is_some_and(|s| matches!(s.execution_provider(), ExecutionProvider::DirectMl))
+            || pitch_formant
+                .as_ref()
+                .is_some_and(|s| matches!(s.execution_provider(), ExecutionProvider::DirectMl))
+            || style_adapter
+                .as_ref()
+                .is_some_and(|s| matches!(s.execution_provider(), ExecutionProvider::DirectMl));
 
         Ok((
             Self {
                 vocoder: RwLock::new(vocoder),
                 hnsep: hnsep.map(RwLock::new),
+                sustain_coart: sustain_coart.map(RwLock::new),
+                pitch_formant: pitch_formant.map(RwLock::new),
+                style_adapter: style_adapter.map(RwLock::new),
                 cpu_session_cfg,
                 server_root: server_root.to_path_buf(),
                 vocoder_path: cfg.vocoder_path.clone(),
                 hnsep_model_path: cfg.hnsep_model_path.clone(),
+                sustain_coart_path: cfg.sustain_coart_path.clone(),
+                pitch_formant_path: cfg.pitch_formant_path.clone(),
+                style_adapter_path: cfg.style_adapter_path.clone(),
             },
             directml_active,
         ))
@@ -252,6 +323,173 @@ impl OnnxRunner for RealOnnxRunner {
             ))),
         }
     }
+
+    fn has_sustain_coart(&self) -> bool {
+        self.sustain_coart.is_some()
+    }
+
+    fn has_pitch_formant(&self) -> bool {
+        self.pitch_formant.is_some()
+    }
+
+    fn has_style_adapter(&self) -> bool {
+        self.style_adapter.is_some()
+    }
+
+    fn run_pitch_formant(
+        &self,
+        mel_in: ArrayView2<f32>,
+        f0_target: &[f32],
+        gender_ctrl: &[f32],
+    ) -> Result<Array2<f32>, ResampleError> {
+        let Some(pf_lock) = self.pitch_formant.as_ref() else {
+            return Ok(mel_in.to_owned());
+        };
+        let (first_res, was_gpu) = {
+            let guard = pf_lock.read().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.transform(mel_in, f0_target, gender_ctrl),
+                guard.is_gpu_ep(),
+            )
+        };
+        match first_res {
+            Ok(out) => Ok(out),
+            Err(err) if was_gpu => {
+                {
+                    let mut wguard = pf_lock.write().unwrap_or_else(|e| e.into_inner());
+                    if wguard.is_gpu_ep() {
+                        tracing::warn!(
+                            "PitchFormant failed on {} ({err}); hot-swapping to CPUExecutionProvider",
+                            wguard.execution_provider()
+                        );
+                        let cpu_pf = load_session_with_fallbacks(
+                            "PitchFormant (runtime CPU fallback)",
+                            &self.server_root,
+                            &self.pitch_formant_path,
+                            DEFAULT_PITCH_FORMANT_ONNX_PATHS,
+                            |p| PitchFormantSession::load_with_config(p, &self.cpu_session_cfg),
+                        )
+                        .map_err(ResampleError::Internal)?;
+                        let _ = cpu_pf.warmup();
+                        *wguard = cpu_pf;
+                    }
+                }
+                let guard = pf_lock.read().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .transform(mel_in, f0_target, gender_ctrl)
+                    .map_err(|e| ResampleError::Internal(format!("PitchFormant CPU failed: {e}")))
+            }
+            Err(err) => Err(ResampleError::Internal(format!(
+                "PitchFormant inference failed: {err}"
+            ))),
+        }
+    }
+
+    fn run_sustain_coart(
+        &self,
+        mel_coarse: ArrayView2<f32>,
+        f0_hz: &[f32],
+        edit_mask: &[f32],
+        anchor_mask: &[f32],
+    ) -> Result<Array2<f32>, ResampleError> {
+        let Some(sc_lock) = self.sustain_coart.as_ref() else {
+            return Ok(mel_coarse.to_owned());
+        };
+        let (first_res, was_gpu) = {
+            let guard = sc_lock.read().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.refine(mel_coarse, f0_hz, edit_mask, anchor_mask),
+                guard.is_gpu_ep(),
+            )
+        };
+        match first_res {
+            Ok(out) => Ok(out),
+            Err(err) if was_gpu => {
+                {
+                    let mut wguard = sc_lock.write().unwrap_or_else(|e| e.into_inner());
+                    if wguard.is_gpu_ep() {
+                        tracing::warn!(
+                            "SustainCoart failed on {} ({err}); hot-swapping to CPUExecutionProvider",
+                            wguard.execution_provider()
+                        );
+                        let cpu_sc = load_session_with_fallbacks(
+                            "SustainCoart (runtime CPU fallback)",
+                            &self.server_root,
+                            &self.sustain_coart_path,
+                            DEFAULT_SUSTAIN_COART_ONNX_PATHS,
+                            |p| SustainCoartSession::load_with_config(p, &self.cpu_session_cfg),
+                        )
+                        .map_err(ResampleError::Internal)?;
+                        let _ = cpu_sc.warmup();
+                        *wguard = cpu_sc;
+                    }
+                }
+                let guard = sc_lock.read().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .refine(mel_coarse, f0_hz, edit_mask, anchor_mask)
+                    .map_err(|e| ResampleError::Internal(format!("SustainCoart CPU failed: {e}")))
+            }
+            Err(err) => Err(ResampleError::Internal(format!(
+                "SustainCoart inference failed: {err}"
+            ))),
+        }
+    }
+
+    fn run_style_adapter(
+        &self,
+        mel_in: ArrayView2<f32>,
+        f0_hz: &[f32],
+        style_ctrl: ArrayView2<f32>,
+    ) -> Result<(Array2<f32>, Array2<f32>), ResampleError> {
+        let Some(sa_lock) = self.style_adapter.as_ref() else {
+            return Ok((mel_in.to_owned(), Array2::<f32>::zeros((3, mel_in.ncols()))));
+        };
+        let (first_res, was_gpu) = {
+            let guard = sa_lock.read().unwrap_or_else(|e| e.into_inner());
+            (guard.adapt(mel_in, f0_hz, style_ctrl), guard.is_gpu_ep())
+        };
+        match first_res {
+            Ok(out) => Ok((out.mel_styled, out.growl_sub_ctrl)),
+            Err(err) if was_gpu => {
+                {
+                    let mut wguard = sa_lock.write().unwrap_or_else(|e| e.into_inner());
+                    if wguard.is_gpu_ep() {
+                        tracing::warn!(
+                            "StyleAdapter failed on {} ({err}); hot-swapping to CPUExecutionProvider",
+                            wguard.execution_provider()
+                        );
+                        let cpu_sa = load_session_with_fallbacks(
+                            "StyleAdapter (runtime CPU fallback)",
+                            &self.server_root,
+                            &self.style_adapter_path,
+                            DEFAULT_STYLE_ADAPTER_ONNX_PATHS,
+                            |p| StyleAdapterSession::load_with_config(p, &self.cpu_session_cfg),
+                        )
+                        .map_err(ResampleError::Internal)?;
+                        let _ = cpu_sa.warmup();
+                        *wguard = cpu_sa;
+                    }
+                }
+                let guard = sa_lock.read().unwrap_or_else(|e| e.into_inner());
+                let out = guard.adapt(mel_in, f0_hz, style_ctrl).map_err(|e| {
+                    ResampleError::Internal(format!("StyleAdapter CPU failed: {e}"))
+                })?;
+                Ok((out.mel_styled, out.growl_sub_ctrl))
+            }
+            Err(err) => Err(ResampleError::Internal(format!(
+                "StyleAdapter inference failed: {err}"
+            ))),
+        }
+    }
+}
+
+fn has_any_model_candidate(server_root: &Path, configured: &str, default_rels: &[&str]) -> bool {
+    if resolve_asset_path(server_root, configured).is_file() {
+        return true;
+    }
+    default_rels
+        .iter()
+        .any(|rel| server_root.join(rel).is_file())
 }
 
 fn map_device_preference(pref: ServerDevicePreference) -> OnnxDevicePreference {
@@ -303,6 +541,123 @@ fn load_session_with_fallbacks<T>(
             Err(last_err)
         }
     }
+}
+
+struct OptionalNeuralSpec<'a> {
+    kind: &'a str,
+    fallback_desc: &'a str,
+    enabled: bool,
+    configured: &'a str,
+    default_rels: &'a [&'a str],
+}
+
+trait OptionalNeuralSession: Sized {
+    fn load_cfg(path: &Path, cfg: &SessionConfig) -> Result<Self, OnnxError>;
+    fn warmup_session(&self) -> Result<(), OnnxError>;
+    fn is_gpu(&self) -> bool;
+    fn ep_label(&self) -> String;
+    fn path_buf(&self) -> PathBuf;
+}
+
+macro_rules! impl_optional_neural_session {
+    ($ty:ty) => {
+        impl OptionalNeuralSession for $ty {
+            fn load_cfg(path: &Path, cfg: &SessionConfig) -> Result<Self, OnnxError> {
+                <$ty>::load_with_config(path, cfg)
+            }
+            fn warmup_session(&self) -> Result<(), OnnxError> {
+                self.warmup()
+            }
+            fn is_gpu(&self) -> bool {
+                self.is_gpu_ep()
+            }
+            fn ep_label(&self) -> String {
+                self.execution_provider().to_string()
+            }
+            fn path_buf(&self) -> PathBuf {
+                self.model_path().to_path_buf()
+            }
+        }
+    };
+}
+
+impl_optional_neural_session!(SustainCoartSession);
+impl_optional_neural_session!(PitchFormantSession);
+impl_optional_neural_session!(StyleAdapterSession);
+
+fn load_optional_neural_session<T: OptionalNeuralSession>(
+    spec: &OptionalNeuralSpec<'_>,
+    server_root: &Path,
+    primary_cfg: &SessionConfig,
+    cpu_cfg: &SessionConfig,
+) -> Option<T> {
+    let kind = spec.kind;
+    let fallback_desc = spec.fallback_desc;
+    if !spec.enabled || spec.configured.trim().is_empty() {
+        return None;
+    }
+    if !has_any_model_candidate(server_root, spec.configured, spec.default_rels) {
+        tracing::info!(
+            "Melos {kind} ONNX not installed at '{}'; using {fallback_desc}",
+            spec.configured
+        );
+        return None;
+    }
+    let t0 = Instant::now();
+    let mut sess = match load_session_with_fallbacks(
+        kind,
+        server_root,
+        spec.configured,
+        spec.default_rels,
+        |p| T::load_cfg(p, primary_cfg),
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!("{kind} model unavailable ({err}); using {fallback_desc}");
+            return None;
+        }
+    };
+    if let Err(err) = sess.warmup_session() {
+        if sess.is_gpu() {
+            tracing::warn!(
+                "{kind} warmup failed on {} ({err}); retrying on CPUExecutionProvider",
+                sess.ep_label()
+            );
+            let cpu_label = format!("{kind} (CPU fallback)");
+            match load_session_with_fallbacks(
+                &cpu_label,
+                server_root,
+                spec.configured,
+                spec.default_rels,
+                |p| T::load_cfg(p, cpu_cfg),
+            ) {
+                Ok(cpu_sess) => match cpu_sess.warmup_session() {
+                    Ok(()) => sess = cpu_sess,
+                    Err(e) => {
+                        tracing::warn!(
+                            "{kind} CPU warmup failed ({e}); degrading to {fallback_desc}"
+                        );
+                        return None;
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!("{kind} CPU fallback unavailable ({e}); using {fallback_desc}");
+                    return None;
+                }
+            }
+        } else {
+            tracing::warn!("{kind} warmup failed ({err}); degrading to {fallback_desc}");
+            return None;
+        }
+    }
+    tracing::info!(
+        "Loaded Melos {kind} '{}' on {} (gpu={}, {:.1}ms)",
+        sess.path_buf().display(),
+        sess.ep_label(),
+        sess.is_gpu(),
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    Some(sess)
 }
 
 fn main() {

@@ -8,6 +8,7 @@ description = "Clean-room Mel, HN-SEP STFT/ISTFT, Akima pitch/time-axis, and Ht 
 
 [dependencies]
 hifi_core = { path = "../hifi_core" }
+hifi_ivaldi.workspace = true
 ndarray.workspace = true
 thiserror.workspace = true
 num-complex = "0.4"

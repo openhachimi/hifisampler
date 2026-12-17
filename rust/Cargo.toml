@@ -5,7 +5,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.4.0"
 edition = "2021"
 authors = ["melos contributors"]
 license = "Apache-2.0"
@@ -33,6 +33,7 @@ uuid = { version = "1.10", features = ["v4", "fast-rng"] }
 approx = "0.5"
 
 # Internal workspace crates
+hifi_ivaldi = { path = "crates/hifi_ivaldi" }
 hifi_lufs = { path = "crates/hifi_lufs" }
 
 [profile.release]

@@ -670,7 +670,11 @@ fn test_stft_shape_and_fused_mel_tension_parity() {
             .compute_compressed_with_gender(audio, gender, 1.0)
             .unwrap();
         assert_eq!(got_drc.dim(), ref_drc.dim());
-        assert_eq!(got_drc.as_slice().unwrap(), ref_drc.as_slice().unwrap());
+        let drc_diff = max_abs_diff_f32(got_drc.as_slice().unwrap(), ref_drc.as_slice().unwrap());
+        assert!(
+            drc_diff < 1e-5,
+            "compute_compressed_with_gender mismatch for gender={gender}: max_diff={drc_diff}"
+        );
     }
 
     // 3. Assert apply_tension_and_coupling_with_config is lossless vs standalone functions

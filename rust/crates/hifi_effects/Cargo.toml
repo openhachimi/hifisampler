@@ -8,6 +8,7 @@ description = "Clean-room vocal DSP effects (vocal fry, growl, A-flag modulation
 
 [dependencies]
 hifi_dsp = { path = "../hifi_dsp" }
+hifi_ivaldi.workspace = true
 ndarray.workspace = true
 
 [dev-dependencies]
