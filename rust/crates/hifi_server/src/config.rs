@@ -99,6 +99,7 @@ pub struct ServerConfig {
     pub coart_morph: bool,
     pub intra_vb_anchor: bool,
     pub incremental_vocoder: bool,
+    pub transient_restore: bool,
     pub max_workers: MaxWorkersConfig,
     pub device: String,
     pub device_preference: DevicePreference,
@@ -125,7 +126,7 @@ impl Default for ServerConfig {
             fill: 6,
             vocoder_path: "./pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx".to_string(),
             model_type: "onnx".to_string(),
-            hnsep_model_path: "./hnsep/vr/model.onnx".to_string(),
+            hnsep_model_path: "./neural/melos-hnsep.onnx".to_string(),
             sustain_coart_path: "./neural/melos-sustain-coart.onnx".to_string(),
             pitch_formant_path: "./neural/melos-pitch-formant.onnx".to_string(),
             style_adapter_path: "./neural/melos-style-adapter.onnx".to_string(),
@@ -141,6 +142,7 @@ impl Default for ServerConfig {
             coart_morph: true,
             intra_vb_anchor: true,
             incremental_vocoder: true,
+            transient_restore: true,
             max_workers: MaxWorkersConfig::Fixed(2),
             device: "auto".to_string(),
             device_preference: DevicePreference::Auto,
@@ -284,6 +286,9 @@ impl ServerConfig {
         }
         if let Some(v) = get_bool(flat, "incremental_vocoder") {
             self.incremental_vocoder = v;
+        }
+        if let Some(v) = get_bool(flat, "transient_restore") {
+            self.transient_restore = v;
         }
         if let Some(val) = flat.get("max_workers") {
             match val {
@@ -549,6 +554,10 @@ performance:
         assert_eq!(cfg.max_workers.resolve(true), 1);
         assert!((1..=4).contains(&cfg.max_workers.resolve_http_workers()));
         assert_eq!(MaxWorkersConfig::Fixed(2).resolve_http_workers(), 2);
+        assert!(cfg.transient_restore);
+        cfg.apply_yaml_str("processing:\n  transient_restore: false\n")
+            .unwrap();
+        assert!(!cfg.transient_restore);
         assert_eq!(cfg.idle_timeout, 120);
     }
 

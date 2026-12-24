@@ -17,6 +17,7 @@ migraphx = []
 all-eps = ["directml", "cuda", "rocm", "coreml", "migraphx"]
 
 [dependencies]
+hifi_dsp = { path = "../hifi_dsp" }
 ndarray.workspace = true
 thiserror.workspace = true
 log = "0.4"

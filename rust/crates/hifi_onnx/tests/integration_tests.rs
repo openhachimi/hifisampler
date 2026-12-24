@@ -242,11 +242,30 @@ fn hnsep_resolves_pt_to_onnx_and_runs_1025_and_1024_tensors() {
     let cpu = HnsepSession::load(&pt_path, DevicePreference::Cpu)
         .expect("HNSEP load via .pt config path must resolve sibling .onnx");
     assert_eq!(cpu.execution_provider(), &ExecutionProvider::Cpu);
+    assert_eq!(cpu.model_kind(), hifi_onnx::HnsepModelKind::LegacyTwoWay);
+    assert!(!cpu.is_three_way());
+    assert!(cpu.requires_32hop_padding());
     assert_eq!(cpu.config().n_fft, 2048);
     assert_eq!(cpu.config().hop_length, 512);
     assert_eq!(cpu.config().expected_freq_bins, Some(1025));
 
     cpu.warmup().expect("hnsep warmup must succeed");
+
+    // Verify real legacy 1-output model runs separate_three_way & separate cleanly with exact conservation
+    let test_wave: Vec<f32> = (0..4410)
+        .map(|i| 0.3 * (2.0 * std::f32::consts::PI * 330.0 * i as f32 / 44_100.0).sin())
+        .collect();
+    let sep3 = cpu.separate_three_way(&test_wave).unwrap();
+    assert!(sep3.transient.is_none());
+    assert_eq!(sep3.trans_gate_max, 0.0);
+    assert_eq!(sep3.harmonic.len(), test_wave.len());
+    assert_eq!(sep3.breath.len(), test_wave.len());
+    for i in 0..test_wave.len() {
+        assert!((sep3.harmonic[i] + sep3.breath[i] - test_wave[i]).abs() < 1e-5);
+    }
+    let (h2, ap2) = cpu.separate(&test_wave).unwrap();
+    assert_eq!(h2, sep3.harmonic);
+    assert_eq!(ap2, sep3.breath);
 
     // Native [1, 2, 1025, T] tensor (matching `util/onnx_dsp.py` & `hifi_dsp`).
     let mut spec_1025 = Array4::<f32>::zeros((1, 2, 1025, 32));

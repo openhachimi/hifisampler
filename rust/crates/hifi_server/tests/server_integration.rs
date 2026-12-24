@@ -403,3 +403,139 @@ fn concurrent_workers_overlap_without_outer_gpu_lock() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn three_way_hnsep_protects_transient_from_hb_hv_and_honors_transient_restore_flag() {
+    use hifi_onnx::HnsepMaskOutput;
+    use ndarray::Array3;
+    use std::sync::Mutex;
+
+    struct ThreeWayMockRunner {
+        gate_val: f32,
+        hnsep_calls: AtomicUsize,
+        last_mel: Mutex<Option<ndarray::Array2<f32>>>,
+    }
+
+    impl OnnxRunner for ThreeWayMockRunner {
+        fn hnsep_uses_gpu(&self) -> bool {
+            false
+        }
+        fn vocoder_uses_gpu(&self) -> bool {
+            false
+        }
+        fn hnsep_is_three_way(&self) -> bool {
+            true
+        }
+        fn run_hnsep_mask(&self, stft_tensor: &Array4<f32>) -> Result<Array4<f32>, ResampleError> {
+            self.run_hnsep_three_way_masks(stft_tensor)
+                .map(|o| o.mask_harm)
+        }
+        fn run_hnsep_three_way_masks(
+            &self,
+            stft_tensor: &Array4<f32>,
+        ) -> Result<HnsepMaskOutput, ResampleError> {
+            self.hnsep_calls.fetch_add(1, Ordering::SeqCst);
+            let (b, _, f, t) = stft_tensor.dim();
+            let mut mask_harm = Array4::<f32>::zeros((b, 2, f, t));
+            mask_harm.slice_mut(ndarray::s![.., 0, .., ..]).fill(0.5);
+            let mut mask_trans = Array4::<f32>::zeros((b, 2, f, t));
+            mask_trans.slice_mut(ndarray::s![.., 0, .., ..]).fill(0.3);
+            let trans_gate = Array3::<f32>::from_elem((b, 1, t), self.gate_val);
+            Ok(HnsepMaskOutput {
+                mask_harm,
+                mask_trans: Some(mask_trans),
+                trans_gate: Some(trans_gate),
+                trans_gate_max: self.gate_val,
+            })
+        }
+        fn run_vocoder(&self, mel: ArrayView2<f32>, f0: &[f32]) -> Result<Vec<f32>, ResampleError> {
+            *self.last_mel.lock().unwrap() = Some(mel.to_owned());
+            Ok(vec![0.05_f32; f0.len().max(1) * 512])
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("hifi_routea_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let in_wav = tmp.join("plosive.wav");
+    generate_sine_wav(&in_wav, 0.30);
+
+    // 1. Active transient gate (0.8 >= 0.08): Hb0Hv0 suppresses harmonic & breath,
+    //    but y_trans (0.3 * wave) remains protected -> Mel energy stays well above silence floor!
+    let runner_active = Arc::new(ThreeWayMockRunner {
+        gate_val: 0.80,
+        hnsep_calls: AtomicUsize::new(0),
+        last_mel: Mutex::new(None),
+    });
+    let engine_active =
+        RealResampleEngine::new(ServerConfig::default(), runner_active.clone()).unwrap();
+    let stats = StatsCollector::default();
+    let out_active = tmp.join("out_hb0hv0_active.wav");
+    engine_active
+        .resample(
+            &[
+                in_wav.to_string_lossy().into_owned(),
+                out_active.to_string_lossy().into_owned(),
+                "A4".to_string(),
+                "100".to_string(),
+                "Hb0Hv1".to_string(),
+                "0".to_string(),
+                "200".to_string(),
+            ],
+            &stats,
+        )
+        .unwrap();
+    assert!(out_active.exists());
+    assert_eq!(runner_active.hnsep_calls.load(Ordering::SeqCst), 1);
+    let mel_active = runner_active.last_mel.lock().unwrap().clone().unwrap();
+    let max_mel_active = mel_active.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+
+    // 2. Inactive transient gate (0.02 < 0.08): transient ISTFT skipped, so y_trans is None
+    //    and Hb0Hv1 attenuates almost everything -> peak Mel is much lower than active y_trans!
+    let in_wav2 = tmp.join("vowel.wav");
+    generate_sine_wav(&in_wav2, 0.30);
+    let runner_low = Arc::new(ThreeWayMockRunner {
+        gate_val: 0.02,
+        hnsep_calls: AtomicUsize::new(0),
+        last_mel: Mutex::new(None),
+    });
+    let cfg_no_tr = ServerConfig {
+        transient_restore: false,
+        ..ServerConfig::default()
+    };
+    let engine_low = RealResampleEngine::new(cfg_no_tr, runner_low.clone()).unwrap();
+    let out_low = tmp.join("out_hb0hv1_low.wav");
+    engine_low
+        .resample(
+            &[
+                in_wav2.to_string_lossy().into_owned(),
+                out_low.to_string_lossy().into_owned(),
+                "A4".to_string(),
+                "100".to_string(),
+                "Hb0Hv1".to_string(),
+                "0".to_string(),
+                "200".to_string(),
+            ],
+            &stats,
+        )
+        .unwrap();
+    let mel_low = runner_low.last_mel.lock().unwrap().clone().unwrap();
+    let max_mel_low = mel_low.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_mel_active > max_mel_low + 2.0,
+        "Protected y_trans under Hb0Hv1 must retain >2 nats more energy than skipped-transient run (active={max_mel_active:.2}, low={max_mel_low:.2})"
+    );
+
+    // 3. melos-server.default.yaml loads cleanly with transient_restore = true
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let loaded = hifi_server::config::load_server_config(&root, None).unwrap();
+    assert!(loaded.transient_restore);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

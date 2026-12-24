@@ -10,6 +10,7 @@ pub mod mel;
 pub mod phrase;
 pub mod pitch;
 pub mod tension;
+pub mod transient;
 
 pub use coart::{
     hermite_ease, morph_log_mel_frame, morph_log_mel_frame_with_voicing, morph_mel_power_into,
@@ -44,6 +45,11 @@ pub use tension::{
     apply_tension_and_coupling, apply_tension_and_coupling_with_config,
     couple_aperiodic_to_tension, couple_aperiodic_to_tension_with_config,
     pre_emphasis_base_tension, pre_emphasis_base_tension_with_config, TensionConfig,
+};
+pub use transient::{
+    extract_highpass_transient_residual, inject_plosive_transient_in_place, TransientAlignment,
+    TransientRestoreConfig, DEFAULT_TRANSIENT_FADE_MS, DEFAULT_TRANSIENT_HP_CUTOFF_HZ,
+    DEFAULT_TRANSIENT_UNVOICED_F0_HZ,
 };
 
 /// Errors produced by `hifi_dsp` spectral, interpolation, and tension routines.

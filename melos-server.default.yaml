@@ -5,7 +5,8 @@ version: 0.4.0
 model:
   vocoder_path: "./pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx"
   model_type: "onnx"
-  hnsep_model_path: "./hnsep/vr/model.onnx"
+  # Auto-prefers neural/melos-hnsep.onnx when installed, falling back to hnsep/vr/model.onnx ("" disables HN-SEP)
+  hnsep_model_path: "./neural/melos-hnsep.onnx"
   sustain_coart_path: "./neural/melos-sustain-coart.onnx"
   pitch_formant_path: "./neural/melos-pitch-formant.onnx"
   style_adapter_path: "./neural/melos-style-adapter.onnx"
@@ -34,6 +35,7 @@ processing:
   coart_morph: true
   intra_vb_anchor: true
   incremental_vocoder: true
+  transient_restore: true
 
 performance:
   max_workers: 2

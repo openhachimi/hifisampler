@@ -10,8 +10,9 @@ use hifi_core::wavtool::{
     WavtoolEnvelope, SOFT_CLIP_THRESHOLD,
 };
 use hifi_dsp::{
-    build_spliced_phrase_mel_and_f0_with_options, layout_phrase_timeline, mel_island_head_tail,
-    PhraseNoteMelSlice, PhraseSpliceOptions, PhraseTimelineItem, PHRASE_PAD_FRAMES,
+    build_spliced_phrase_mel_and_f0_with_options, inject_plosive_transient_in_place,
+    layout_phrase_timeline, mel_island_head_tail, PhraseNoteMelSlice, PhraseSpliceOptions,
+    PhraseTimelineItem, TransientAlignment, TransientRestoreConfig, PHRASE_PAD_FRAMES,
 };
 use hifi_effects::{
     apply_hg_growl_curve, apply_lf_vocal_fry_in_place, apply_lookahead_peak_limit,
@@ -160,6 +161,16 @@ pub fn compute_source_sample_id(in_file: &Path) -> u64 {
     }
 }
 
+/// Optional Route A plosive transient residual metadata carried in-memory on [`PreparedNote`]
+/// for post-vocoder unvoiced consonant-head restoration (`t < new_con` and `f0_target < 45 Hz`).
+#[derive(Debug, Clone)]
+pub struct PreparedTransient {
+    pub transient_wave: Arc<Vec<f32>>,
+    pub source_offset_sec: f64,
+    pub vel: f64,
+    pub new_con_sec: f64,
+}
+
 /// Prepared acoustic payload for a single note without needing a prior GPU vocoder run.
 #[derive(Debug, Clone)]
 pub struct PreparedNote {
@@ -199,6 +210,8 @@ pub struct PreparedNote {
     pub hd: i32,
     /// Deterministic 64-bit FNV-1a identifier of the underlying voicebank source WAV (`0` if unknown).
     pub source_id: u64,
+    /// Optional in-memory Route A plosive transient residual for unvoiced consonant-head restoration.
+    pub transient_restore: Option<Arc<PreparedTransient>>,
 }
 
 /// Binary `MELOSNT2` sidecar serialization errors.
@@ -678,6 +691,7 @@ pub fn load_note_sidecar_with_fingerprint(
         sustain_edit_start_sec,
         hd,
         source_id,
+        transient_restore: None,
     }))
 }
 
@@ -1525,6 +1539,41 @@ where
         }
     }
 
+    // 1b. Route A post-vocoder plosive transient restoration on unvoiced fixed consonant heads.
+    let transient_cfg = TransientRestoreConfig::default();
+    for &span_idx in &mel_span_indices {
+        let span = &layout.spans[span_idx];
+        let step = &steps[span.item_index];
+        let PhraseStepKind::MelNote { prepared, .. } = &step.kind else {
+            continue;
+        };
+        let Some(ref tr) = prepared.transient_restore else {
+            continue;
+        };
+        let s0 = span.start_sample.min(total_samples);
+        let s1 = span.end_sample.min(total_samples);
+        if s1 <= s0 || tr.vel <= 1e-6 {
+            continue;
+        }
+        let stp_sec = step.stp_ms / 1000.0;
+        let align = TransientAlignment {
+            sample_rate,
+            source_offset_sec: tr.source_offset_sec + stp_sec / tr.vel,
+            vel: tr.vel,
+            render_start_sec: prepared.new_start + stp_sec,
+            new_con_sec: tr.new_con_sec,
+            t_mel: &prepared.t_mel,
+            f0_target: &prepared.f0_render,
+            gain_scale: 1.0,
+        };
+        inject_plosive_transient_in_place(
+            &mut render[s0..s1],
+            Some(tr.transient_wave.as_slice()),
+            &align,
+            &transient_cfg,
+        );
+    }
+
     // 2. Continuous-LFO phrase-wide HG growl (`apply_hg_growl_curve`): single uninterrupted 80 Hz
     //    phase across note boundaries (eliminates span IIR clicks & overlap LFO flanging).
     let any_hg = mel_span_indices.iter().any(|&span_idx| {
@@ -2064,6 +2113,7 @@ mod tests {
             sustain_edit_start_sec: Some(0.11),
             hd: -65,
             source_id: 0x1234_5678_9ABC_DEF0,
+            transient_restore: None,
         };
 
         save_note_sidecar(&sidecar_path, &note).unwrap();

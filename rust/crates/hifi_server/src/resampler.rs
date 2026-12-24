@@ -1,6 +1,7 @@
 use crate::phrase_mgr::{PhraseBatchRequest, WavtoolStepRequest};
 use crate::stats::StatsCollector;
 use hifi_core::utau::{note_to_midi, parse_flags, parse_tempo, UtauFlags};
+use hifi_onnx::HnsepMaskOutput;
 use ndarray::{Array2, Array4, ArrayView2};
 use std::path::{Path, PathBuf};
 
@@ -138,6 +139,27 @@ pub trait OnnxRunner: Send + Sync {
     fn hnsep_uses_gpu(&self) -> bool;
     fn vocoder_uses_gpu(&self) -> bool;
     fn run_hnsep_mask(&self, stft_tensor: &Array4<f32>) -> Result<Array4<f32>, ResampleError>;
+
+    /// Whether the loaded HN-SEP session is a Route A 3-output `MelosHnsepTransientNet`
+    /// (`output`, `mask_trans`, `trans_gate`, without legacy `32 * hop` padding).
+    fn hnsep_is_three_way(&self) -> bool {
+        false
+    }
+
+    /// Run 3-way HN-SEP complex mask inference on `[1, 2, F, T]`.
+    /// Defaults to wrapping `run_hnsep_mask` as legacy 2-way separation (`mask_trans = None`).
+    fn run_hnsep_three_way_masks(
+        &self,
+        stft_tensor: &Array4<f32>,
+    ) -> Result<HnsepMaskOutput, ResampleError> {
+        let mask_harm = self.run_hnsep_mask(stft_tensor)?;
+        Ok(HnsepMaskOutput {
+            mask_harm,
+            mask_trans: None,
+            trans_gate: None,
+            trans_gate_max: 0.0,
+        })
+    }
     fn run_vocoder(
         &self,
         mel_n_mels_by_t: ArrayView2<f32>,

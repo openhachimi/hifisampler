@@ -870,6 +870,69 @@ impl HnsepStft {
         })
     }
 
+    /// Prepares mono audio directly for stride-1 Route A `MelosHnsepTransientNet` without
+    /// legacy `32 * hop_length` block padding (at most `< hop_length` trailing zero samples
+    /// so centered overlap-add ISTFT covers `0..wave.len()` cleanly).
+    pub fn prepare_input_direct(&self, wave: &[f32]) -> Result<HnsepPrepared, DspError> {
+        let orig_len = wave.len();
+        let rem = orig_len % self.hop_length;
+        let tr_pad = if orig_len == 0 {
+            self.hop_length
+        } else if rem == 0 {
+            0
+        } else {
+            self.hop_length - rem
+        };
+
+        let x_padded = if tr_pad == 0 {
+            wave.to_vec()
+        } else {
+            constant_pad_1d(wave, 0, tr_pad, 0.0)
+        };
+        let frames = stft_1d_frames(
+            &x_padded,
+            self.n_fft,
+            self.hop_length,
+            &self.window,
+            true,
+            PadMode::Constant(0.0),
+        )?;
+
+        let n_freq = frames.n_freq;
+        let n_frames = frames.n_frames;
+        let mut spec = Array2::<Complex32>::zeros((n_freq, n_frames));
+        let mut tensor = Array4::<f32>::zeros((1, 2, n_freq, n_frames));
+
+        let spec_dst = spec.as_slice_mut().expect("fresh Array2 is contiguous");
+        let tensor_dst = tensor.as_slice_mut().expect("fresh Array4 is contiguous");
+        let plane_len = n_freq * n_frames;
+        let (re_plane, im_plane) = tensor_dst.split_at_mut(plane_len);
+
+        for f0 in (0..n_freq).step_by(TRANSPOSE_TILE) {
+            let f_end = (f0 + TRANSPOSE_TILE).min(n_freq);
+            for t0 in (0..n_frames).step_by(TRANSPOSE_TILE) {
+                let t_end = (t0 + TRANSPOSE_TILE).min(n_frames);
+                for f in f0..f_end {
+                    let dst_row = f * n_frames;
+                    for t in t0..t_end {
+                        let c = frames.data[t * n_freq + f];
+                        let idx = dst_row + t;
+                        spec_dst[idx] = c;
+                        re_plane[idx] = c.re;
+                        im_plane[idx] = c.im;
+                    }
+                }
+            }
+        }
+
+        Ok(HnsepPrepared {
+            spec,
+            tensor,
+            orig_len,
+            tl_pad: 0,
+        })
+    }
+
     /// Applies an ONNX `[1, 2, F, T]` complex mask tensor and synthesizes the separated harmonic
     /// waveform cropped back to `prepared.orig_len`.
     pub fn reconstruct_from_mask(

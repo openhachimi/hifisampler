@@ -10,8 +10,8 @@ use crate::phrase_mgr::{
     normalize_path_key, note_sidecar_path, save_note_sidecar,
     synthesize_phrase_steps_with_neural_and_incremental, write_stub_wav, NotePrepCache,
     PhraseBatchRequest, PhraseLufsConfig, PhraseNeuralHooks, PhraseRenderResult,
-    PhraseSessionStore, PhraseStepKind, PhraseStepRecord, PreparedNote, SidecarConfigFingerprint,
-    WavtoolStepRequest, MAX_PHRASE_DURATION_MS,
+    PhraseSessionStore, PhraseStepKind, PhraseStepRecord, PreparedNote, PreparedTransient,
+    SidecarConfigFingerprint, WavtoolStepRequest, MAX_PHRASE_DURATION_MS,
 };
 use crate::resampler::{
     build_feature_cache_path, OnnxRunner, ResampleEngine, ResampleError, ResampleJob,
@@ -21,13 +21,13 @@ use crate::vb_profile::VoicebankProfileStore;
 use hifi_core::audio::{
     read_wav_with_target_rate, resolve_audio_path, write_wav, AudioBuffer, AudioError,
 };
-use hifi_core::cache::{stat_sig, CacheManager, CachedFeatures};
+use hifi_core::cache::{stat_sig, CacheManager, CachedFeatures, StatSig};
 use hifi_core::utau::{pitch_string_to_cents, UtauFlags};
 use hifi_core::wavtool::{take_active_standalone_cursor, WavtoolEnvelope};
 use hifi_dsp::{
     apply_tension_and_coupling_with_config, build_single_note_style_ctrl_matrix,
-    resample_mel_and_pitch, HnsepStft, MelConfig, MelSpectrogram, ResampleTimeParams,
-    TensionConfig,
+    inject_plosive_transient_in_place, resample_mel_and_pitch, HnsepStft, MelConfig,
+    MelSpectrogram, ResampleTimeParams, TensionConfig, TransientAlignment, TransientRestoreConfig,
 };
 use hifi_effects::{
     apply_amplitude_modulation, apply_hg_growl, apply_lf_vocal_fry_in_place,
@@ -37,7 +37,7 @@ use hifi_effects::{
 use hifi_lufs::{loudness_norm_fast, LoudnessNormOptions};
 use ndarray::Array2;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
@@ -47,6 +47,71 @@ use std::time::{Duration, Instant, SystemTime};
 
 const MAX_STEP_DURATION_MS: f64 = 600_000.0;
 const MAX_PHRASE_STEPS: usize = 4_096;
+const MAX_TRANSIENT_RAM_ITEMS: usize = 64;
+
+type SharedWave = Arc<Vec<f32>>;
+
+#[derive(Clone)]
+struct TransientCacheEntry {
+    src_sig: Option<StatSig>,
+    transient: Option<SharedWave>,
+}
+
+struct CachedHnsepResult {
+    harmonic: SharedWave,
+    transient: Option<SharedWave>,
+    cache_hit: bool,
+}
+
+/// Bounded RAM LRU caching optional Route A separated plosive-transient waveforms per source WAV.
+#[derive(Default)]
+struct TransientWaveCache {
+    order: VecDeque<String>,
+    entries: HashMap<String, TransientCacheEntry>,
+}
+
+impl TransientWaveCache {
+    fn get(&mut self, source_wav: &Path, force_generate: bool) -> Option<Option<SharedWave>> {
+        let key = normalize_path_key(source_wav);
+        if force_generate {
+            if self.entries.remove(&key).is_some() {
+                self.order.retain(|k| k != &key);
+            }
+            return None;
+        }
+        let cur_sig = stat_sig(source_wav);
+        if let Some(entry) = self.entries.get(&key).cloned() {
+            let stale = matches!((cur_sig, entry.src_sig), (Some(c), Some(p)) if c != p);
+            if !stale {
+                self.order.retain(|k| k != &key);
+                self.order.push_back(key);
+                return Some(entry.transient);
+            }
+            self.entries.remove(&key);
+            self.order.retain(|k| k != &key);
+        }
+        None
+    }
+
+    fn insert(&mut self, source_wav: &Path, transient: Option<SharedWave>) {
+        let key = normalize_path_key(source_wav);
+        let src_sig = stat_sig(source_wav);
+        if self.entries.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+        } else {
+            while self.entries.len() >= MAX_TRANSIENT_RAM_ITEMS {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.entries.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries
+            .insert(key, TransientCacheEntry { src_sig, transient });
+    }
+}
 
 #[derive(serde::Deserialize)]
 struct HnsepYamlMeta {
@@ -187,6 +252,7 @@ pub struct RealResampleEngine {
     pub config: ServerConfig,
     pub cache_manager: Arc<CacheManager>,
     pub hnsep_cache: HnsepCache,
+    transient_cache: Mutex<TransientWaveCache>,
     pub mel_analyzer: MelSpectrogram,
     pub hnsep_stft: HnsepStft,
     pub onnx: Arc<dyn OnnxRunner>,
@@ -278,6 +344,7 @@ impl RealResampleEngine {
             config,
             cache_manager,
             hnsep_cache: HnsepCache::default(),
+            transient_cache: Mutex::new(TransientWaveCache::default()),
             mel_analyzer,
             hnsep_stft,
             onnx,
@@ -300,7 +367,8 @@ impl RealResampleEngine {
             | ((sustain_on as u8) << 1)
             | ((style_on as u8) << 2)
             | ((pf_on as u8) << 3)
-            | ((self.config.intra_vb_anchor as u8) << 4);
+            | ((self.config.intra_vb_anchor as u8) << 4)
+            | ((self.config.transient_restore as u8) << 5);
         SidecarConfigFingerprint {
             sample_rate: self.config.sample_rate,
             hop_size: self.config.hop_size as u32,
@@ -383,6 +451,93 @@ impl RealResampleEngine {
         self.cache_manager
             .save_wav_cache_arc(&resolved, Arc::clone(&buf));
         Ok(buf)
+    }
+
+    fn separate_hnsep_cached(
+        &self,
+        in_file: &Path,
+        raw_wave: &[f32],
+        force_generate: bool,
+    ) -> Result<CachedHnsepResult, ResampleError> {
+        let hnsep_path = hnsep_disk_cache_path(in_file);
+        let hlock = self.cache_manager.get_lock(&hnsep_path);
+        let _hguard = hlock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let three_way = self.onnx.hnsep_is_three_way();
+        let cached_h = self.hnsep_cache.load(&hnsep_path, in_file, force_generate);
+        if !three_way {
+            if let Some(harmonic) = cached_h {
+                return Ok(CachedHnsepResult {
+                    harmonic,
+                    transient: None,
+                    cache_hit: true,
+                });
+            }
+            let prepared = self
+                .hnsep_stft
+                .prepare_input(raw_wave)
+                .map_err(|e| ResampleError::Internal(e.to_string()))?;
+            let mask = self.onnx.run_hnsep_mask(&prepared.tensor)?;
+            let separated = self
+                .hnsep_stft
+                .reconstruct_from_mask(&prepared, mask.view())
+                .map_err(|e| ResampleError::Internal(e.to_string()))?;
+            let harmonic = self.hnsep_cache.save(&hnsep_path, in_file, separated);
+            return Ok(CachedHnsepResult {
+                harmonic,
+                transient: None,
+                cache_hit: false,
+            });
+        }
+
+        let cached_t = self
+            .transient_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(in_file, force_generate);
+        if let (Some(harmonic), Some(transient)) = (cached_h, cached_t) {
+            return Ok(CachedHnsepResult {
+                harmonic,
+                transient,
+                cache_hit: true,
+            });
+        }
+
+        let prepared = self
+            .hnsep_stft
+            .prepare_input_direct(raw_wave)
+            .map_err(|e| ResampleError::Internal(e.to_string()))?;
+        let mask_out = self.onnx.run_hnsep_three_way_masks(&prepared.tensor)?;
+        let harmonic_vec = self
+            .hnsep_stft
+            .reconstruct_from_mask(&prepared, mask_out.mask_harm.view())
+            .map_err(|e| ResampleError::Internal(e.to_string()))?;
+
+        let transient_arc: Option<SharedWave> =
+            if mask_out.trans_gate_max >= hifi_onnx::TRANSIENT_GATE_SKIP_THRESHOLD {
+                if let Some(ref mask_trans) = mask_out.mask_trans {
+                    let tr_vec = self
+                        .hnsep_stft
+                        .reconstruct_from_mask(&prepared, mask_trans.view())
+                        .map_err(|e| ResampleError::Internal(e.to_string()))?;
+                    Some(Arc::new(tr_vec))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        let harmonic = self.hnsep_cache.save(&hnsep_path, in_file, harmonic_vec);
+        self.transient_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(in_file, transient_arc.clone());
+        Ok(CachedHnsepResult {
+            harmonic,
+            transient: transient_arc,
+            cache_hit: false,
+        })
     }
 
     fn get_features(
@@ -475,29 +630,12 @@ impl RealResampleEngine {
         let mut hnsep_cache_hit = false;
 
         if Self::needs_hnsep(eff_flags) {
-            let hnsep_path = hnsep_disk_cache_path(&job.in_file);
-            let hlock = self.cache_manager.get_lock(&hnsep_path);
-            let harmonic: Arc<Vec<f32>> = {
-                let _hguard = hlock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(cached_h) =
-                    self.hnsep_cache
-                        .load(&hnsep_path, &job.in_file, force_generate)
-                {
-                    hnsep_cache_hit = true;
-                    cached_h
-                } else {
-                    let prepared = self
-                        .hnsep_stft
-                        .prepare_input(raw_wave)
-                        .map_err(|e| ResampleError::Internal(e.to_string()))?;
-                    let mask = self.onnx.run_hnsep_mask(&prepared.tensor)?;
-                    let separated = self
-                        .hnsep_stft
-                        .reconstruct_from_mask(&prepared, mask.view())
-                        .map_err(|e| ResampleError::Internal(e.to_string()))?;
-                    self.hnsep_cache.save(&hnsep_path, &job.in_file, separated)
-                }
-            };
+            let CachedHnsepResult {
+                harmonic,
+                transient: transient_opt,
+                cache_hit: hit,
+            } = self.separate_hnsep_cached(&job.in_file, raw_wave, force_generate)?;
+            hnsep_cache_hit = hit;
 
             let harmonic_raw: &[f32] = &harmonic;
             let harmonic_aligned: Cow<'_, [f32]> = if harmonic_raw.len() == raw_wave.len() {
@@ -509,11 +647,37 @@ impl RealResampleEngine {
                 Cow::Owned(padded)
             };
             let harmonic_slice: &[f32] = &harmonic_aligned;
-            let aperiodic: Vec<f32> = raw_wave
-                .iter()
-                .zip(harmonic_slice.iter())
-                .map(|(&w, &h)| w - h)
-                .collect();
+
+            let transient_aligned: Option<Cow<'_, [f32]>> = transient_opt.as_ref().map(|tr_arc| {
+                let tr_raw: &[f32] = tr_arc;
+                if tr_raw.len() == raw_wave.len() {
+                    Cow::Borrowed(tr_raw)
+                } else {
+                    let mut padded = vec![0.0_f32; raw_wave.len()];
+                    let copy_n = tr_raw.len().min(raw_wave.len());
+                    padded[..copy_n].copy_from_slice(&tr_raw[..copy_n]);
+                    Cow::Owned(padded)
+                }
+            });
+
+            // Exact waveform conservation: y_breath = raw_wave - y_harm - y_trans.
+            // In 3-way mode, `Hb` scales ONLY `y_breath` and `Hv` scales ONLY `y_harm`,
+            // leaving `y_trans` protected from breath attenuation or blow-up.
+            let aperiodic: Vec<f32> = if let Some(ref tr_cow) = transient_aligned {
+                let tr_slice: &[f32] = tr_cow;
+                raw_wave
+                    .iter()
+                    .zip(harmonic_slice.iter())
+                    .zip(tr_slice.iter())
+                    .map(|((&w, &h), &t)| w - h - t)
+                    .collect()
+            } else {
+                raw_wave
+                    .iter()
+                    .zip(harmonic_slice.iter())
+                    .map(|(&w, &h)| w - h)
+                    .collect()
+            };
 
             if tension != 0 || openness != 0 || singer_formant != 0 {
                 let b_tension = -(tension as f64) / 50.0;
@@ -536,23 +700,47 @@ impl RealResampleEngine {
                 .map_err(|e| ResampleError::Internal(e.to_string()))?;
                 let b_scale = breath as f32 / 100.0;
                 let v_scale = voicing as f32 / 100.0;
-                wave = Cow::Owned(
-                    ap_mod
-                        .iter()
-                        .zip(seg_mod.iter())
-                        .map(|(&a, &s)| b_scale * a + v_scale * s)
-                        .collect(),
-                );
+                wave = if let Some(ref tr_cow) = transient_aligned {
+                    let tr_slice: &[f32] = tr_cow;
+                    Cow::Owned(
+                        ap_mod
+                            .iter()
+                            .zip(seg_mod.iter())
+                            .zip(tr_slice.iter())
+                            .map(|((&a, &s), &t)| b_scale * a + v_scale * s + t)
+                            .collect(),
+                    )
+                } else {
+                    Cow::Owned(
+                        ap_mod
+                            .iter()
+                            .zip(seg_mod.iter())
+                            .map(|(&a, &s)| b_scale * a + v_scale * s)
+                            .collect(),
+                    )
+                };
             } else {
                 let b_scale = breath as f32 / 100.0;
                 let v_scale = voicing as f32 / 100.0;
-                wave = Cow::Owned(
-                    aperiodic
-                        .iter()
-                        .zip(harmonic_slice.iter())
-                        .map(|(&a, &h)| b_scale * a + v_scale * h)
-                        .collect(),
-                );
+                wave = if let Some(ref tr_cow) = transient_aligned {
+                    let tr_slice: &[f32] = tr_cow;
+                    Cow::Owned(
+                        aperiodic
+                            .iter()
+                            .zip(harmonic_slice.iter())
+                            .zip(tr_slice.iter())
+                            .map(|((&a, &h), &t)| b_scale * a + v_scale * h + t)
+                            .collect(),
+                    )
+                } else {
+                    Cow::Owned(
+                        aperiodic
+                            .iter()
+                            .zip(harmonic_slice.iter())
+                            .map(|(&a, &h)| b_scale * a + v_scale * h)
+                            .collect(),
+                    )
+                };
             }
         } else if breath != 100 || voicing != 100 {
             let scale_factor = breath as f32 / 100.0;
@@ -700,6 +888,34 @@ impl RealResampleEngine {
             ),
         };
 
+        let transient_restore = if self.config.transient_restore && self.onnx.hnsep_is_three_way() {
+            let cached_t = self
+                .transient_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&job.in_file, false);
+            let trans_wave = match cached_t {
+                Some(opt) => opt,
+                None => match self.read_wave_cached(&job.in_file) {
+                    Ok(wave_buf) => self
+                        .separate_hnsep_cached(&job.in_file, &wave_buf.samples, false)
+                        .ok()
+                        .and_then(|res| res.transient),
+                    Err(_) => None,
+                },
+            };
+            trans_wave.map(|transient_wave| {
+                Arc::new(PreparedTransient {
+                    transient_wave,
+                    source_offset_sec: job.offset_ms / 1000.0,
+                    vel: (1.0 - job.velocity / 100.0).exp2(),
+                    new_con_sec: resampled.new_con,
+                })
+            })
+        } else {
+            None
+        };
+
         Ok(PreparedNote {
             mel_render,
             f0_render,
@@ -737,6 +953,7 @@ impl RealResampleEngine {
                 0
             },
             source_id: compute_source_sample_id(&job.in_file),
+            transient_restore,
         })
     }
 
@@ -917,6 +1134,27 @@ impl RealResampleEngine {
         }
 
         apply_scale_inverse(&mut render, features.scale);
+
+        if self.config.transient_restore {
+            if let Some(ref tr) = prepared.transient_restore {
+                let align = TransientAlignment {
+                    sample_rate: self.config.sample_rate,
+                    source_offset_sec: tr.source_offset_sec,
+                    vel: tr.vel,
+                    render_start_sec: prepared.new_start,
+                    new_con_sec: tr.new_con_sec,
+                    t_mel: &prepared.t_mel,
+                    f0_target: &f0_work,
+                    gain_scale: 1.0,
+                };
+                inject_plosive_transient_in_place(
+                    &mut render,
+                    Some(tr.transient_wave.as_slice()),
+                    &align,
+                    &TransientRestoreConfig::default(),
+                );
+            }
+        }
 
         if prepared.hg > 0 {
             if let Some(ref gr_sub) = single_growl_sub {

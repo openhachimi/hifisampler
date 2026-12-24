@@ -22,7 +22,11 @@ pub use device::{
     detect_high_performance_dml_device_id, DevicePreference, ExecutionProvider, SessionConfig,
 };
 pub use error::OnnxError;
-pub use hnsep::{resolve_hnsep_path, HnsepConfig, HnsepSession, DEFAULT_HNSEP_ONNX_PATHS};
+pub use hnsep::{
+    discover_hnsep_path, resolve_hnsep_path, HnsepConfig, HnsepMaskOutput, HnsepModelKind,
+    HnsepSeparation, HnsepSession, DEFAULT_HNSEP_ONNX_PATHS, LEGACY_HNSEP_ONNX_PATHS,
+    MIN_HNSEP_THREE_WAY_FRAMES, PREFERRED_MELOS_HNSEP_ONNX_PATHS, TRANSIENT_GATE_SKIP_THRESHOLD,
+};
 pub use loader::{resolve_ort_library_candidates, resolve_ort_library_path};
 pub use neural::{
     apply_physiological_sustain_vitality, PitchFormantSession, StyleAdapterOutput,

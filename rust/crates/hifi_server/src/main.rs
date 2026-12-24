@@ -1,7 +1,8 @@
 use hifi_onnx::{
-    DevicePreference as OnnxDevicePreference, ExecutionProvider, HnsepSession, OnnxError,
-    PitchFormantSession, SessionConfig, StyleAdapterSession, SustainCoartSession, VocoderSession,
-    DEFAULT_HNSEP_ONNX_PATHS, DEFAULT_PITCH_FORMANT_ONNX_PATHS, DEFAULT_STYLE_ADAPTER_ONNX_PATHS,
+    discover_hnsep_path, DevicePreference as OnnxDevicePreference, ExecutionProvider,
+    HnsepMaskOutput, HnsepSession, OnnxError, PitchFormantSession, SessionConfig,
+    StyleAdapterSession, SustainCoartSession, VocoderSession, DEFAULT_HNSEP_ONNX_PATHS,
+    DEFAULT_PITCH_FORMANT_ONNX_PATHS, DEFAULT_STYLE_ADAPTER_ONNX_PATHS,
     DEFAULT_SUSTAIN_COART_ONNX_PATHS, DEFAULT_VOCODER_ONNX_PATH,
 };
 use hifi_server::config::{
@@ -91,47 +92,61 @@ impl RealOnnxRunner {
             t0.elapsed().as_secs_f64() * 1000.0
         );
 
-        let hnsep = if cfg.hnsep_model_path.trim().is_empty() {
-            None
-        } else {
-            let t_hnsep = Instant::now();
-            let mut sep = load_session_with_fallbacks(
-                "HN-SEP",
-                server_root,
-                &cfg.hnsep_model_path,
-                DEFAULT_HNSEP_ONNX_PATHS,
-                |p| HnsepSession::load_with_config(p, &hnsep_session_cfg),
-            )?;
-            if let Some(reason) = sep.fallback_reason() {
-                tracing::warn!("HN-SEP EP fallback: {reason}");
-            }
-            if let Err(err) = sep.warmup() {
-                if sep.is_gpu_ep() {
-                    tracing::warn!(
-                        "HN-SEP warmup failed on {} ({err}); retrying on CPUExecutionProvider",
-                        sep.execution_provider()
-                    );
-                    sep = load_session_with_fallbacks(
-                        "HN-SEP (CPU fallback)",
-                        server_root,
-                        &cfg.hnsep_model_path,
-                        DEFAULT_HNSEP_ONNX_PATHS,
-                        |p| HnsepSession::load_with_config(p, &cpu_session_cfg),
-                    )?;
-                    sep.warmup()
-                        .map_err(|e| format!("HN-SEP warmup failed on CPU fallback: {e}"))?;
-                } else {
-                    return Err(format!("HN-SEP warmup failed: {err}"));
+        let hnsep = match discover_hnsep_path(server_root, &cfg.hnsep_model_path) {
+            Ok(None) => None,
+            Ok(Some(resolved_path)) => {
+                let t_hnsep = Instant::now();
+                let mut sep = HnsepSession::load_with_config(&resolved_path, &hnsep_session_cfg)
+                    .or_else(|_| {
+                        load_session_with_fallbacks(
+                            "HN-SEP",
+                            server_root,
+                            &cfg.hnsep_model_path,
+                            DEFAULT_HNSEP_ONNX_PATHS,
+                            |p| HnsepSession::load_with_config(p, &hnsep_session_cfg),
+                        )
+                    })?;
+                if let Some(reason) = sep.fallback_reason() {
+                    tracing::warn!("HN-SEP EP fallback: {reason}");
                 }
+                if let Err(err) = sep.warmup() {
+                    if sep.is_gpu_ep() {
+                        tracing::warn!(
+                            "HN-SEP warmup failed on {} ({err}); retrying on CPUExecutionProvider",
+                            sep.execution_provider()
+                        );
+                        sep = HnsepSession::load_with_config(&resolved_path, &cpu_session_cfg)
+                            .or_else(|_| {
+                                load_session_with_fallbacks(
+                                    "HN-SEP (CPU fallback)",
+                                    server_root,
+                                    &cfg.hnsep_model_path,
+                                    DEFAULT_HNSEP_ONNX_PATHS,
+                                    |p| HnsepSession::load_with_config(p, &cpu_session_cfg),
+                                )
+                            })?;
+                        sep.warmup()
+                            .map_err(|e| format!("HN-SEP warmup failed on CPU fallback: {e}"))?;
+                    } else {
+                        return Err(format!("HN-SEP warmup failed: {err}"));
+                    }
+                }
+                tracing::info!(
+                    "Loaded HN-SEP '{}' ({:?}) on {} (gpu={}, {:.1}ms)",
+                    sep.model_path().display(),
+                    sep.model_kind(),
+                    sep.execution_provider(),
+                    sep.is_gpu_ep(),
+                    t_hnsep.elapsed().as_secs_f64() * 1000.0
+                );
+                Some(sep)
             }
-            tracing::info!(
-                "Loaded HN-SEP '{}' on {} (gpu={}, {:.1}ms)",
-                sep.model_path().display(),
-                sep.execution_provider(),
-                sep.is_gpu_ep(),
-                t_hnsep.elapsed().as_secs_f64() * 1000.0
-            );
-            Some(sep)
+            Err(err) => {
+                return Err(format!(
+                    "Failed to discover HN-SEP model for '{}': {err}",
+                    cfg.hnsep_model_path
+                ));
+            }
         };
 
         let neural_pref = cfg
@@ -231,6 +246,22 @@ impl OnnxRunner for RealOnnxRunner {
     }
 
     fn run_hnsep_mask(&self, stft_tensor: &Array4<f32>) -> Result<Array4<f32>, ResampleError> {
+        self.run_hnsep_three_way_masks(stft_tensor)
+            .map(|out| out.mask_harm)
+    }
+
+    fn hnsep_is_three_way(&self) -> bool {
+        self.hnsep.as_ref().is_some_and(|lock| {
+            lock.read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_three_way()
+        })
+    }
+
+    fn run_hnsep_three_way_masks(
+        &self,
+        stft_tensor: &Array4<f32>,
+    ) -> Result<HnsepMaskOutput, ResampleError> {
         let Some(hnsep_lock) = self.hnsep.as_ref() else {
             return Err(ResampleError::Internal(
                 "HN-SEP model is disabled or unavailable".into(),
@@ -238,7 +269,10 @@ impl OnnxRunner for RealOnnxRunner {
         };
         let (first_res, was_gpu) = {
             let guard = hnsep_lock.read().unwrap_or_else(|e| e.into_inner());
-            (guard.forward(stft_tensor.view()), guard.is_gpu_ep())
+            (
+                guard.forward_three_way(stft_tensor.view()),
+                guard.is_gpu_ep(),
+            )
         };
         match first_res {
             Ok(mask) => Ok(mask),
@@ -250,20 +284,27 @@ impl OnnxRunner for RealOnnxRunner {
                             "HN-SEP runtime inference failed on {} ({err}); hot-swapping to CPUExecutionProvider and retrying",
                             wguard.execution_provider()
                         );
-                        let cpu_sep = load_session_with_fallbacks(
-                            "HN-SEP (runtime CPU fallback)",
-                            &self.server_root,
-                            &self.hnsep_model_path,
-                            DEFAULT_HNSEP_ONNX_PATHS,
-                            |p| HnsepSession::load_with_config(p, &self.cpu_session_cfg),
-                        )
-                        .map_err(ResampleError::Internal)?;
+                        let cpu_path = wguard.model_path().to_path_buf();
+                        let cpu_sep =
+                            HnsepSession::load_with_config(&cpu_path, &self.cpu_session_cfg)
+                                .or_else(|_| {
+                                    load_session_with_fallbacks(
+                                        "HN-SEP (runtime CPU fallback)",
+                                        &self.server_root,
+                                        &self.hnsep_model_path,
+                                        DEFAULT_HNSEP_ONNX_PATHS,
+                                        |p| {
+                                            HnsepSession::load_with_config(p, &self.cpu_session_cfg)
+                                        },
+                                    )
+                                })
+                                .map_err(ResampleError::Internal)?;
                         let _ = cpu_sep.warmup();
                         *wguard = cpu_sep;
                     }
                 }
                 let guard = hnsep_lock.read().unwrap_or_else(|e| e.into_inner());
-                guard.forward(stft_tensor.view()).map_err(|e| {
+                guard.forward_three_way(stft_tensor.view()).map_err(|e| {
                     ResampleError::Internal(format!(
                         "HN-SEP inference failed after CPU fallback: {e}"
                     ))
