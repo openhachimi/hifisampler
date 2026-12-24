@@ -218,3 +218,11 @@ def test_stage1_training_step_smoke_cpu() -> None:
 
     for name, p in model.named_parameters():
         assert torch.all(torch.isfinite(p)), f"Parameter {name} became non-finite after step"
+
+    # Regression test: zero-target stem (clean_harm / unvoiced regime) must NOT explode STFT loss
+    silent_tgt = torch.zeros_like(batch[0][:1])
+    nonzero_pred = batch[0][:1] * 0.5
+    zero_stem_loss = stft_loss(nonzero_pred, silent_tgt, ref_wav=batch[0][:1])
+    assert torch.isfinite(zero_stem_loss) and float(zero_stem_loss.item()) < 15.0, (
+        f"Silent-stem STFT loss exploded: {float(zero_stem_loss.item())}"
+    )

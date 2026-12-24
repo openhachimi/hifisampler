@@ -348,7 +348,12 @@ class RouteAHnsepDataset(Dataset):
 
 
 class MultiResComplexStftLoss(nn.Module):
-    """4-scale Complex + Log-Magnitude + Spectral Convergence STFT loss strictly in FP32."""
+    """4-scale Mixture-Normalized Complex + Log-Magnitude + Spectral Convergence STFT loss in FP32.
+
+    Normalizes both `pred` and `target` by `ref_wav` (the mixture) RMS before STFT so losses stay
+    strictly loudness-invariant across `-30..0 dBFS` AND bounded `O(1)` even when a target stem is
+    identically zero (e.g. `unvoiced` with `y_harm_gt == 0` or `clean_harm` with `y_breath_gt == 0`).
+    """
 
     def __init__(self, scales: Tuple[Tuple[int, int, int], ...] = ((256, 64, 256), (512, 128, 512), (1024, 256, 1024), (2048, 512, 2048))) -> None:
         super().__init__()
@@ -364,32 +369,40 @@ class MultiResComplexStftLoss(nn.Module):
         self,
         pred: torch.Tensor,
         target: torch.Tensor,
+        ref_wav: Optional[torch.Tensor] = None,
         scale_weights: Optional[Tuple[float, ...]] = None,
     ) -> torch.Tensor:
         with torch.amp.autocast("cuda", enabled=False):
             p32 = pred.float()
             t32 = target.float()
+            ref = ref_wav.float() if ref_wav is not None else t32
+            # Per-utterance RMS normalization anchored to mixture (never divides by 0 on silent stems!)
+            rms = torch.sqrt(ref.pow(2).mean(dim=-1, keepdim=True) + 1e-8)
+            p_n = p32 / rms
+            t_n = t32 / rms
+            r_n = ref / rms
+
             weights = scale_weights or tuple(1.0 / len(self.scales) for _ in self.scales)
             total = torch.zeros((), device=p32.device, dtype=torch.float32)
             for (n_fft, hop, win), w_s in zip(self.scales, weights):
                 if w_s <= 0.0:
                     continue
                 window = getattr(self, f"win_{n_fft}").float()
-                sp_p = torch.stft(p32, n_fft, hop, win, window, center=True, return_complex=True)
-                sp_t = torch.stft(t32, n_fft, hop, win, window, center=True, return_complex=True)
+                sp_p = torch.stft(p_n, n_fft, hop, win, window, center=True, return_complex=True)
+                sp_t = torch.stft(t_n, n_fft, hop, win, window, center=True, return_complex=True)
+                with torch.no_grad():
+                    sp_r = torch.stft(r_n, n_fft, hop, win, window, center=True, return_complex=True)
+                    mag_r = torch.sqrt(sp_r.real.pow(2) + sp_r.imag.pow(2) + 1e-10)
+                    r_mean = mag_r.mean(dim=(1, 2), keepdim=True) + 1e-3
+                    r_frob = torch.linalg.vector_norm(mag_r, dim=(1, 2)) + 1e-3
 
                 mag_p = torch.sqrt(sp_p.real.pow(2) + sp_p.imag.pow(2) + 1e-10)
                 mag_t = torch.sqrt(sp_t.real.pow(2) + sp_t.imag.pow(2) + 1e-10)
 
-                # Normalized complex L1 preserves exact linear phase slope (crucial for <2 ms plosive bursts!)
-                norm_denom = mag_t.mean(dim=(1, 2), keepdim=True) + 1e-4
-                ri_l1 = (
-                    torch.abs(sp_p.real - sp_t.real) + torch.abs(sp_p.imag - sp_t.imag)
-                ) / norm_denom
-                log_l1 = torch.abs(torch.log(mag_p + 1e-5) - torch.log(mag_t + 1e-5))
-                sc = torch.linalg.vector_norm(mag_t - mag_p, dim=(1, 2)) / (
-                    torch.linalg.vector_norm(mag_t, dim=(1, 2)) + 1e-5
-                )
+                # Mixture-normalized complex L1 preserves exact linear phase slope without 0-target explosion
+                ri_l1 = (torch.abs(sp_p.real - sp_t.real) + torch.abs(sp_p.imag - sp_t.imag)) / r_mean
+                log_l1 = torch.abs(torch.log(mag_p + 1e-3) - torch.log(mag_t + 1e-3))
+                sc = torch.linalg.vector_norm(mag_t - mag_p, dim=(1, 2)) / r_frob
                 total = total + float(w_s) * (0.45 * ri_l1.mean() + 0.35 * log_l1.mean() + 0.20 * sc.mean())
             return total
 
@@ -544,15 +557,19 @@ def compute_routea_step_losses(
         stats: Dict[str, float] = {}
 
         if remix_idx.numel() > 0:
-            loss_h = stft_loss_fn(y_h[remix_idx], y_h_gt[remix_idx])
-            loss_b = stft_loss_fn(y_b[remix_idx], y_b_gt[remix_idx])
-            # Emphasize fine 1.45 ms (256/64) and 2.9 ms (512/128) STFT scales + time-domain L1 on transient
+            mix_r = wav_mix[remix_idx].float()
+            mix_rms = torch.sqrt(mix_r.pow(2).mean(dim=-1, keepdim=True) + 1e-8)
+
+            loss_h = stft_loss_fn(y_h[remix_idx], y_h_gt[remix_idx], ref_wav=mix_r)
+            loss_b = stft_loss_fn(y_b[remix_idx], y_b_gt[remix_idx], ref_wav=mix_r)
+            # Emphasize fine 1.45 ms (256/64) and 2.9 ms (512/128) STFT scales + RMS-normalized time L1 on transient
             loss_t_stft = stft_loss_fn(
                 y_t[remix_idx],
                 y_t_gt[remix_idx],
+                ref_wav=mix_r,
                 scale_weights=(0.45, 0.35, 0.12, 0.08),
             )
-            loss_t_wav = F.l1_loss(y_t[remix_idx], y_t_gt[remix_idx]) * 8.0
+            loss_t_wav = F.l1_loss(y_t[remix_idx] / mix_rms, y_t_gt[remix_idx] / mix_rms) * 2.0
             loss_t = loss_t_stft + loss_t_wav
 
             # Frame-level transient gate BCE + strict non-burst L1 sparsity
