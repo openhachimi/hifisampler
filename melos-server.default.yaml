@@ -33,6 +33,7 @@ processing:
   neural_style_adapter: true
   coart_morph: true
   intra_vb_anchor: true
+  incremental_vocoder: true
 
 performance:
   max_workers: 2

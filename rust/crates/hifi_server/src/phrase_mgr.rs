@@ -1,6 +1,7 @@
 //! Phrase-level continuous Mel+F0 synthesis manager, `MELOSNT2` note sidecar I/O,
 //! bounded L1 `NotePrepCache`, and session-isolated `PhraseSessionStore`.
 
+use crate::incremental_phrase::{synthesize_phrase_waveform_incremental, PhraseIncrementalContext};
 use hifi_core::audio::{read_wav_raw, read_wav_with_target_rate, write_wav, AudioBuffer};
 use hifi_core::cache::{rename_with_retry, stat_sig, StatSig};
 use hifi_core::wavtool::{
@@ -1166,8 +1167,92 @@ pub fn synthesize_phrase_steps_with_neural<F>(
     sample_rate: u32,
     peak_limit: f64,
     lufs_cfg: PhraseLufsConfig,
-    mut neural_hooks: PhraseNeuralHooks<'_>,
+    neural_hooks: PhraseNeuralHooks<'_>,
     run_vocoder: F,
+) -> Result<PhraseRenderResult, String>
+where
+    F: FnOnce(&Array2<f32>, &[f32]) -> Result<Vec<f32>, String>,
+{
+    synthesize_phrase_steps_core(
+        steps,
+        n_mels,
+        hop_size,
+        sample_rate,
+        peak_limit,
+        lufs_cfg,
+        neural_hooks,
+        PhraseVocoderDriver::FullOnce(run_vocoder),
+    )
+}
+
+/// Executes continuous phrase synthesis with optional neural Mel hooks and sub-phrase dirty-frame
+/// incremental patch vocoding (`PhraseWaveformPatchCache`).
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_phrase_steps_with_neural_and_incremental<F>(
+    steps: &[PhraseStepRecord],
+    n_mels: usize,
+    hop_size: usize,
+    sample_rate: u32,
+    peak_limit: f64,
+    lufs_cfg: PhraseLufsConfig,
+    neural_hooks: PhraseNeuralHooks<'_>,
+    incremental_ctx: Option<PhraseIncrementalContext<'_>>,
+    mut run_vocoder: F,
+) -> Result<PhraseRenderResult, String>
+where
+    F: FnMut(ArrayView2<f32>, &[f32]) -> Result<Vec<f32>, String>,
+{
+    type DummyOnceFn = fn(&Array2<f32>, &[f32]) -> Result<Vec<f32>, String>;
+    match incremental_ctx {
+        Some(ctx) => synthesize_phrase_steps_core::<DummyOnceFn>(
+            steps,
+            n_mels,
+            hop_size,
+            sample_rate,
+            peak_limit,
+            lufs_cfg,
+            neural_hooks,
+            PhraseVocoderDriver::Incremental {
+                ctx,
+                run: &mut run_vocoder,
+            },
+        ),
+        None => synthesize_phrase_steps_core(
+            steps,
+            n_mels,
+            hop_size,
+            sample_rate,
+            peak_limit,
+            lufs_cfg,
+            neural_hooks,
+            PhraseVocoderDriver::FullOnce(|mel: &Array2<f32>, f0: &[f32]| {
+                run_vocoder(mel.view(), f0)
+            }),
+        ),
+    }
+}
+
+type PhraseSliceVocoderFn<'a> =
+    &'a mut dyn FnMut(ArrayView2<f32>, &[f32]) -> Result<Vec<f32>, String>;
+
+enum PhraseVocoderDriver<'a, FOnce> {
+    FullOnce(FOnce),
+    Incremental {
+        ctx: PhraseIncrementalContext<'a>,
+        run: PhraseSliceVocoderFn<'a>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_phrase_steps_core<F>(
+    steps: &[PhraseStepRecord],
+    n_mels: usize,
+    hop_size: usize,
+    sample_rate: u32,
+    peak_limit: f64,
+    lufs_cfg: PhraseLufsConfig,
+    mut neural_hooks: PhraseNeuralHooks<'_>,
+    vocoder_driver: PhraseVocoderDriver<'_, F>,
 ) -> Result<PhraseRenderResult, String>
 where
     F: FnOnce(&Array2<f32>, &[f32]) -> Result<Vec<f32>, String>,
@@ -1349,7 +1434,26 @@ where
                 }
             }
 
-            let wav_padded = run_vocoder(&spliced.mel, &spliced.f0)?;
+            let wav_padded = match vocoder_driver {
+                PhraseVocoderDriver::FullOnce(run_vocoder) => {
+                    run_vocoder(&spliced.mel, &spliced.f0)?
+                }
+                PhraseVocoderDriver::Incremental { ctx, run } => {
+                    let (wav, outcome) = synthesize_phrase_waveform_incremental(
+                        ctx.cache,
+                        ctx.output_path,
+                        ctx.enabled,
+                        spliced.mel.view(),
+                        &spliced.f0,
+                        hop_size,
+                        sample_rate,
+                        spliced.phrase_scale,
+                        run,
+                    )?;
+                    *ctx.outcome = Some(outcome);
+                    wav
+                }
+            };
             let mut buf = vec![0.0_f32; total_samples];
             if spliced.crop_start < wav_padded.len() {
                 let avail = (wav_padded.len() - spliced.crop_start).min(total_samples);

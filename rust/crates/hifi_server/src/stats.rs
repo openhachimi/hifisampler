@@ -72,6 +72,9 @@ pub struct StatsSnapshot {
     pub cache_hits: u64,
     pub cache_hit_rate: f64,
     pub hnsep_cache_hits: u64,
+    pub phrase_full_vocodes: u64,
+    pub phrase_incremental_patches: u64,
+    pub phrase_exact_cache_hits: u64,
     pub avg_total_ms: f64,
     pub p95_total_ms: f64,
     pub avg_feature_ms: f64,
@@ -87,6 +90,9 @@ struct StatsInner {
     error_count: u64,
     cache_hits: u64,
     hnsep_cache_hits: u64,
+    phrase_full_vocodes: u64,
+    phrase_incremental_patches: u64,
+    phrase_exact_cache_hits: u64,
     start_time: Instant,
 }
 
@@ -116,6 +122,9 @@ impl StatsCollector {
                 error_count: 0,
                 cache_hits: 0,
                 hnsep_cache_hits: 0,
+                phrase_full_vocodes: 0,
+                phrase_incremental_patches: 0,
+                phrase_exact_cache_hits: 0,
                 start_time: Instant::now(),
             }),
         })
@@ -143,6 +152,21 @@ impl StatsCollector {
             guard.history.pop_front();
         }
         guard.history.push_back(stats);
+    }
+
+    pub fn record_phrase_full_vocode(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.phrase_full_vocodes += 1;
+    }
+
+    pub fn record_phrase_incremental_patch(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.phrase_incremental_patches += 1;
+    }
+
+    pub fn record_phrase_exact_cache_hit(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.phrase_exact_cache_hits += 1;
     }
 
     pub fn record_error(
@@ -175,6 +199,9 @@ impl StatsCollector {
         guard.error_count = 0;
         guard.cache_hits = 0;
         guard.hnsep_cache_hits = 0;
+        guard.phrase_full_vocodes = 0;
+        guard.phrase_incremental_patches = 0;
+        guard.phrase_exact_cache_hits = 0;
         guard.start_time = Instant::now();
     }
 
@@ -196,6 +223,9 @@ impl StatsCollector {
             error_count,
             cache_hits,
             hnsep_cache_hits,
+            phrase_full_vocodes,
+            phrase_incremental_patches,
+            phrase_exact_cache_hits,
             start_time,
             history,
         ) = {
@@ -206,6 +236,9 @@ impl StatsCollector {
                 guard.error_count,
                 guard.cache_hits,
                 guard.hnsep_cache_hits,
+                guard.phrase_full_vocodes,
+                guard.phrase_incremental_patches,
+                guard.phrase_exact_cache_hits,
                 guard.start_time,
                 guard.history.iter().cloned().collect::<Vec<_>>(),
             )
@@ -254,6 +287,9 @@ impl StatsCollector {
             cache_hits,
             cache_hit_rate,
             hnsep_cache_hits,
+            phrase_full_vocodes,
+            phrase_incremental_patches,
+            phrase_exact_cache_hits,
             avg_total_ms,
             p95_total_ms,
             avg_feature_ms,

@@ -1,13 +1,17 @@
 use crate::args::is_null_output;
 use crate::cache_locks::{hnsep_disk_cache_path, HnsepCache};
 use crate::config::ServerConfig;
+use crate::incremental_phrase::{
+    PhraseIncrementalContext, PhraseVocodeOutcome, PhraseWaveformPatchCache,
+};
 use crate::phrase_mgr::{
     cleanup_legacy_whd_dat, compute_resampler_args_hash, compute_source_sample_id,
     is_melos_stub_wav, is_sidecar_fresh_for_wav, load_note_sidecar_with_fingerprint,
-    normalize_path_key, note_sidecar_path, save_note_sidecar, synthesize_phrase_steps_with_neural,
-    write_stub_wav, NotePrepCache, PhraseBatchRequest, PhraseLufsConfig, PhraseNeuralHooks,
-    PhraseRenderResult, PhraseSessionStore, PhraseStepKind, PhraseStepRecord, PreparedNote,
-    SidecarConfigFingerprint, WavtoolStepRequest, MAX_PHRASE_DURATION_MS,
+    normalize_path_key, note_sidecar_path, save_note_sidecar,
+    synthesize_phrase_steps_with_neural_and_incremental, write_stub_wav, NotePrepCache,
+    PhraseBatchRequest, PhraseLufsConfig, PhraseNeuralHooks, PhraseRenderResult,
+    PhraseSessionStore, PhraseStepKind, PhraseStepRecord, PreparedNote, SidecarConfigFingerprint,
+    WavtoolStepRequest, MAX_PHRASE_DURATION_MS,
 };
 use crate::resampler::{
     build_feature_cache_path, OnnxRunner, ResampleEngine, ResampleError, ResampleJob,
@@ -189,6 +193,7 @@ pub struct RealResampleEngine {
     pub note_prep_cache: Arc<Mutex<NotePrepCache>>,
     pub phrase_sessions: Mutex<PhraseSessionStore>,
     pub vb_profiles: VoicebankProfileStore,
+    pub phrase_patch_cache: Arc<PhraseWaveformPatchCache>,
     backfill_shared: Arc<BackfillShared>,
     backfill_tx: Option<Sender<BackfillTask>>,
     backfill_worker: Mutex<Option<JoinHandle<()>>>,
@@ -279,6 +284,7 @@ impl RealResampleEngine {
             note_prep_cache,
             phrase_sessions: Mutex::new(PhraseSessionStore::default()),
             vb_profiles: VoicebankProfileStore::new(),
+            phrase_patch_cache: Arc::new(PhraseWaveformPatchCache::default()),
             backfill_shared,
             backfill_tx: worker.is_some().then_some(tx),
             backfill_worker: Mutex::new(worker),
@@ -1127,6 +1133,7 @@ impl RealResampleEngine {
         &self,
         output_path: &Path,
         steps: &[PhraseStepRecord],
+        stats: &StatsCollector,
     ) -> Result<(usize, f64, f64), ResampleError> {
         let mut pf_ms = 0.0_f64;
         let mut style_ms = 0.0_f64;
@@ -1184,7 +1191,16 @@ impl RealResampleEngine {
             sustain_coart: use_sustain.then_some(&mut sustain_cb as _),
         };
 
-        let rendered = synthesize_phrase_steps_with_neural(
+        let is_null_out = is_null_output(&output_path.to_string_lossy());
+        let mut vocode_outcome: Option<PhraseVocodeOutcome> = None;
+        let incremental_ctx = (!is_null_out).then(|| PhraseIncrementalContext {
+            cache: &self.phrase_patch_cache,
+            output_path,
+            enabled: self.config.incremental_vocoder,
+            outcome: &mut vocode_outcome,
+        });
+
+        let rendered = synthesize_phrase_steps_with_neural_and_incremental(
             steps,
             self.config.n_mels,
             self.config.hop_size,
@@ -1192,17 +1208,29 @@ impl RealResampleEngine {
             self.config.peak_limit as f64,
             self.phrase_lufs_config(),
             hooks,
-            |mel, f0| {
+            incremental_ctx,
+            |mel_view, f0| {
                 let t0 = Instant::now();
                 let wav = self
                     .onnx
-                    .run_vocoder(mel.view(), f0)
+                    .run_vocoder(mel_view, f0)
                     .map_err(|e| e.to_string())?;
                 voc_ms += t0.elapsed().as_secs_f64() * 1000.0;
                 Ok(wav)
             },
         )
         .map_err(ResampleError::Internal)?;
+
+        match vocode_outcome {
+            Some(PhraseVocodeOutcome::FullVocode { .. }) => stats.record_phrase_full_vocode(),
+            Some(PhraseVocodeOutcome::IncrementalPatch { .. }) => {
+                stats.record_phrase_incremental_patch();
+            }
+            Some(PhraseVocodeOutcome::ExactCacheHit { .. }) => {
+                stats.record_phrase_exact_cache_hit();
+            }
+            None => {}
+        }
 
         let synthesis_ms = pf_ms + style_ms + sustain_ms + voc_ms;
 
@@ -1550,7 +1578,7 @@ impl ResampleEngine for RealResampleEngine {
 
         if should_synthesize {
             let (output_samples, synthesis_ms, postprocess_ms) =
-                self.execute_phrase_synthesis(&output_path, &snapshot_steps)?;
+                self.execute_phrase_synthesis(&output_path, &snapshot_steps, stats)?;
             if req.batch_id.is_none() {
                 let mut session = session_arc.lock().unwrap_or_else(|e| e.into_inner());
                 session.last_written_output_sig = stat_sig(&output_path);
@@ -1652,7 +1680,7 @@ impl ResampleEngine for RealResampleEngine {
         let feature_ms = t_feat0.elapsed().as_secs_f64() * 1000.0;
 
         let (output_samples, synthesis_ms, postprocess_ms) =
-            self.execute_phrase_synthesis(&output_path, &steps)?;
+            self.execute_phrase_synthesis(&output_path, &steps, stats)?;
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let out_name = output_path
             .file_stem()

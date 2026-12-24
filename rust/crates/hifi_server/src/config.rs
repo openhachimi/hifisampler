@@ -98,6 +98,7 @@ pub struct ServerConfig {
     pub neural_style_adapter: bool,
     pub coart_morph: bool,
     pub intra_vb_anchor: bool,
+    pub incremental_vocoder: bool,
     pub max_workers: MaxWorkersConfig,
     pub device: String,
     pub device_preference: DevicePreference,
@@ -139,6 +140,7 @@ impl Default for ServerConfig {
             neural_style_adapter: true,
             coart_morph: true,
             intra_vb_anchor: true,
+            incremental_vocoder: true,
             max_workers: MaxWorkersConfig::Fixed(2),
             device: "auto".to_string(),
             device_preference: DevicePreference::Auto,
@@ -279,6 +281,9 @@ impl ServerConfig {
         }
         if let Some(v) = get_bool(flat, "intra_vb_anchor") {
             self.intra_vb_anchor = v;
+        }
+        if let Some(v) = get_bool(flat, "incremental_vocoder") {
+            self.incremental_vocoder = v;
         }
         if let Some(val) = flat.get("max_workers") {
             match val {
@@ -523,6 +528,7 @@ processing:
   peak_limit: 0.95
   coart_morph: false
   intra_vb_anchor: false
+  incremental_vocoder: false
 performance:
   max_workers: auto
   device: "directml"
@@ -536,6 +542,8 @@ performance:
         assert!(ServerConfig::default().coart_morph);
         assert!(!cfg.intra_vb_anchor);
         assert!(ServerConfig::default().intra_vb_anchor);
+        assert!(!cfg.incremental_vocoder);
+        assert!(ServerConfig::default().incremental_vocoder);
         assert_eq!(cfg.max_workers, MaxWorkersConfig::Auto);
         assert_eq!(cfg.device_preference, DevicePreference::DirectMl);
         assert_eq!(cfg.max_workers.resolve(true), 1);

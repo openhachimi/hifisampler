@@ -1493,3 +1493,409 @@ fn dynamic_expr_hd_zero_point_single_note_phrase_pchip_and_melos_yaml_manifest()
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+struct NsfConvCountingMockOnnx {
+    vocoder_calls: AtomicUsize,
+    vocoded_frames: AtomicUsize,
+}
+
+impl NsfConvCountingMockOnnx {
+    fn new() -> Self {
+        Self {
+            vocoder_calls: AtomicUsize::new(0),
+            vocoded_frames: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl OnnxRunner for NsfConvCountingMockOnnx {
+    fn hnsep_uses_gpu(&self) -> bool {
+        false
+    }
+
+    fn vocoder_uses_gpu(&self) -> bool {
+        false
+    }
+
+    fn run_hnsep_mask(&self, stft_tensor: &Array4<f32>) -> Result<Array4<f32>, ResampleError> {
+        let (_, _, f, t) = stft_tensor.dim();
+        Ok(Array4::<f32>::from_elem((1, 2, f, t), 0.75))
+    }
+
+    fn run_vocoder(&self, mel: ArrayView2<f32>, f0: &[f32]) -> Result<Vec<f32>, ResampleError> {
+        self.vocoder_calls.fetch_add(1, Ordering::SeqCst);
+        let (n_mels, frames) = mel.dim();
+        self.vocoded_frames.fetch_add(frames, Ordering::SeqCst);
+
+        let hop = 512usize;
+        let sr = 44100.0_f64;
+        let total = frames.max(1) * hop;
+
+        // 15-frame non-causal Mel convolutional envelope + cumulative NSF sine phase starting at 0
+        let mut envs = vec![0.0_f64; frames.max(1)];
+        for (t, slot) in envs.iter_mut().enumerate().take(frames) {
+            let mut acc = 0.0_f64;
+            let mut w_sum = 0.0_f64;
+            for dt in -7isize..=7 {
+                let idx = (t as isize + dt).clamp(0, frames as isize - 1) as usize;
+                let w = 1.0 - (dt.abs() as f64) / 8.0;
+                w_sum += w;
+                let mut e_col = 0.0_f64;
+                for m in (4..n_mels.min(64)).step_by(8) {
+                    e_col += (mel[[m, idx]].clamp(-12.0, 2.0) as f64).exp();
+                }
+                acc += w * (e_col / 8.0);
+            }
+            *slot = (0.15 + 0.65 * (acc / w_sum.max(1e-9))).clamp(0.05, 0.85);
+        }
+
+        let mut out = Vec::with_capacity(total);
+        let mut phase = 0.0_f64;
+        for i in 0..total {
+            let f_idx = (i / hop).min(frames.saturating_sub(1));
+            let next_idx = (f_idx + 1).min(frames.saturating_sub(1));
+            let frac = (i % hop) as f64 / (hop as f64);
+            let hz = (f0[f_idx] as f64) * (1.0 - frac) + (f0[next_idx] as f64) * frac;
+            let env = envs[f_idx] * (1.0 - frac) + envs[next_idx] * frac;
+            phase = (phase + hz / sr).rem_euclid(1.0);
+            let w0 = 2.0 * std::f64::consts::PI * phase;
+            let s = env * (0.24 * w0.sin() + 0.09 * (2.0 * w0 + 0.3).sin());
+            out.push(s as f32);
+        }
+        Ok(out)
+    }
+}
+
+#[test]
+fn twenty_five_note_phrase_incremental_vocoder_exact_hit_patch_and_length_fallback() {
+    let tmp = std::env::temp_dir().join(format!("melos_incvoc_25n_{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&tmp).unwrap();
+    let in_wav = tmp.join("src_vowel.wav");
+    generate_sine_wav(&in_wav, 0.45);
+
+    let onnx = Arc::new(NsfConvCountingMockOnnx::new());
+    let cfg = ServerConfig {
+        wave_norm: false,
+        auto_vocal_fry: false,
+        ..ServerConfig::default()
+    };
+    let engine = RealResampleEngine::new(cfg, onnx.clone()).unwrap();
+    let stats = StatsCollector::default();
+
+    let scale_tones = ["C4", "D4", "E4", "F4", "G4", "A4", "B4", "C5"];
+    let build_25_notes = |note12_pitchbend: &str, note12_dur_ms: f64| -> Vec<PhraseBatchNoteSpec> {
+        (0..25)
+            .map(|idx| {
+                let tone = scale_tones[idx % scale_tones.len()];
+                let dur = if idx == 12 { note12_dur_ms } else { 220.0 };
+                let mut args = make_resampler_args(
+                    &in_wav,
+                    &tmp.join(format!("n-{idx:02}.wav")),
+                    tone,
+                    &format!("{}", (dur + 40.0) as usize),
+                );
+                if idx == 12 && !note12_pitchbend.is_empty() {
+                    args[12] = note12_pitchbend.to_string();
+                }
+                PhraseBatchNoteSpec {
+                    resampler_args: Some(args),
+                    wav_file: None,
+                    is_silence: false,
+                    stp_ms: 0.0,
+                    dur_ms: dur,
+                    envelope: env_tokens(if idx == 0 { 0.0 } else { 30.0 }),
+                }
+            })
+            .collect()
+    };
+
+    let out_phrase = tmp.join("cat-11223344.wav");
+
+    // 1. Initial 25-note render -> FullVocode (100% of phrase frames)
+    engine
+        .render_phrase_batch(
+            PhraseBatchRequest {
+                output_file: out_phrase.to_string_lossy().into_owned(),
+                notes: build_25_notes("AA", 220.0),
+            },
+            &stats,
+        )
+        .unwrap();
+    let full_frames = onnx.vocoded_frames.load(Ordering::SeqCst);
+    assert_eq!(onnx.vocoder_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        full_frames > 350,
+        "expected >350 frames for 25-note phrase, got {full_frames}"
+    );
+    let wav_pass1 = read_wav(&out_phrase).unwrap();
+    let snap1 = stats.snapshot(0, true, None);
+    assert_eq!(snap1.phrase_full_vocodes, 1);
+    assert_eq!(snap1.phrase_exact_cache_hits, 0);
+    assert_eq!(snap1.phrase_incremental_patches, 0);
+
+    // 2. Re-render identical 25-note phrase (0 dirty frames) -> 0 GPU vocoder calls!
+    engine
+        .render_phrase_batch(
+            PhraseBatchRequest {
+                output_file: out_phrase.to_string_lossy().into_owned(),
+                notes: build_25_notes("AA", 220.0),
+            },
+            &stats,
+        )
+        .unwrap();
+    assert_eq!(onnx.vocoder_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(onnx.vocoded_frames.load(Ordering::SeqCst), full_frames);
+    let wav_pass2 = read_wav(&out_phrase).unwrap();
+    assert_eq!(wav_pass1.samples, wav_pass2.samples);
+    let snap2 = stats.snapshot(0, true, None);
+    assert_eq!(snap2.phrase_exact_cache_hits, 1);
+
+    // 3. Tweak Note 12 pitchbend (`+10..20 cents`, UTAU base64 ` K` = +10 cents repeated `#20#`)
+    //    and output to rolled OpenUtau hash `cat-99aabbcc.wav` in the same folder!
+    let out_edited_lineage = tmp.join("cat-99aabbcc.wav");
+    let edited_notes = build_25_notes("AK#20#AA", 220.0);
+    engine
+        .render_phrase_batch(
+            PhraseBatchRequest {
+                output_file: out_edited_lineage.to_string_lossy().into_owned(),
+                notes: edited_notes.clone(),
+            },
+            &stats,
+        )
+        .unwrap();
+    assert_eq!(onnx.vocoder_calls.load(Ordering::SeqCst), 2);
+    let patched_delta_frames = onnx.vocoded_frames.load(Ordering::SeqCst) - full_frames;
+    assert!(
+        patched_delta_frames < (full_frames * 35) / 100,
+        "expected <35% vocoded frames on 1-of-25 note edit, got {patched_delta_frames}/{full_frames}"
+    );
+    let snap3 = stats.snapshot(0, true, None);
+    assert_eq!(snap3.phrase_incremental_patches, 1);
+
+    // Render ground-truth full re-vocode to a distinct non-`cat-*` filename for comparison
+    let out_full_ref = tmp.join("ground_truth_full.wav");
+    engine
+        .render_phrase_batch(
+            PhraseBatchRequest {
+                output_file: out_full_ref.to_string_lossy().into_owned(),
+                notes: edited_notes,
+            },
+            &stats,
+        )
+        .unwrap();
+
+    let wav_patched = read_wav(&out_edited_lineage).unwrap();
+    let wav_ref = read_wav(&out_full_ref).unwrap();
+    assert_eq!(wav_patched.samples.len(), wav_pass1.samples.len());
+    assert_eq!(wav_patched.samples.len(), wav_ref.samples.len());
+
+    // Verify high SNR (>45 dB) on untouched prefix Notes 0..8 (`[0 .. 70_000]` samples)
+    let prefix_n = 70_000.min(wav_ref.samples.len());
+    let sig_e: f64 = wav_ref.samples[..prefix_n]
+        .iter()
+        .map(|&v| (v as f64) * (v as f64))
+        .sum();
+    let err_e: f64 = wav_ref.samples[..prefix_n]
+        .iter()
+        .zip(wav_patched.samples[..prefix_n].iter())
+        .map(|(&a, &b)| {
+            let d = (a as f64) - (b as f64);
+            d * d
+        })
+        .sum();
+    let prefix_snr_db = if err_e <= 1e-18 {
+        120.0
+    } else {
+        10.0 * (sig_e / err_e).log10()
+    };
+    assert!(
+        prefix_snr_db > 60.0,
+        "expected >60 dB SNR on untouched prefix notes, got {prefix_snr_db:.1} dB"
+    );
+
+    // Verify click-free continuity across entire 25-note output waveform
+    let max_step_of = |s: &[f32]| -> f32 {
+        s.windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max)
+    };
+    let max_step_patched = max_step_of(&wav_patched.samples);
+    let max_step_ref = max_step_of(&wav_ref.samples);
+    assert!(
+        max_step_patched <= max_step_ref * 1.15,
+        "boundary click in patched 25-note WAV: max_step={max_step_patched} vs ref={max_step_ref}"
+    );
+
+    // 4. Duration change on Note 12 (`220ms -> 340ms`) -> clean fallback to full-phrase vocoding!
+    let frames_before_len_change = onnx.vocoded_frames.load(Ordering::SeqCst);
+    engine
+        .render_phrase_batch(
+            PhraseBatchRequest {
+                output_file: out_edited_lineage.to_string_lossy().into_owned(),
+                notes: build_25_notes("AK#20#AA", 340.0),
+            },
+            &stats,
+        )
+        .unwrap();
+    let frames_len_change = onnx.vocoded_frames.load(Ordering::SeqCst) - frames_before_len_change;
+    assert!(
+        frames_len_change > full_frames,
+        "length change must trigger full-phrase vocode (> {full_frames} frames), got {frames_len_change}"
+    );
+    let wav_longer = read_wav(&out_edited_lineage).unwrap();
+    let expected_extra_samples = (0.120 * 44100.0_f64).round() as usize;
+    assert_eq!(
+        wav_longer.samples.len(),
+        wav_pass1.samples.len() + expected_extra_samples
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn real_pc_nsf_hifigan_onnx_incremental_patch_is_click_free_when_model_present() {
+    use hifi_onnx::{DevicePreference, OrtRuntime, SessionConfig, VocoderSession};
+    use hifi_server::incremental_phrase::{
+        synthesize_phrase_waveform_incremental, PhraseVocodeOutcome, PhraseWaveformPatchCache,
+        BLEND_FRAMES,
+    };
+
+    // Locate real PC-NSF-HiFiGAN model & ONNX Runtime dylib when available on developer/CI machine
+    let model_candidates = [
+        std::path::PathBuf::from("../pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx"),
+        std::path::PathBuf::from(
+            r"C:\Project\hifi\pc_nsf_hifigan_44.1k_hop512_128bin_2025.02\model.onnx",
+        ),
+    ];
+    let Some(model_path) = model_candidates.into_iter().find(|p| p.is_file()) else {
+        return;
+    };
+
+    let ort_candidates = [
+        None,
+        Some(std::path::Path::new(
+            r"C:\Project\hifi\.venv\Lib\site-packages\onnxruntime\capi\onnxruntime.dll",
+        )),
+    ];
+    let mut vocoder_opt: Option<VocoderSession> = None;
+    for cand in ort_candidates {
+        if let Some(p) = cand {
+            if !p.is_file() {
+                continue;
+            }
+        }
+        if let Ok(rt) = OrtRuntime::load(cand) {
+            let sess_cfg = SessionConfig::with_device(DevicePreference::Cpu);
+            if let Ok(sess) = VocoderSession::load_with_runtime(rt, &model_path, &sess_cfg) {
+                vocoder_opt = Some(sess);
+                break;
+            }
+        }
+    }
+    let Some(vocoder) = vocoder_opt else {
+        return;
+    };
+
+    let total_frames = 360usize;
+    let hop_size = 512usize;
+    let mut mel = Array2::<f32>::from_elem((128, total_frames), -5.5_f32);
+    // Synthesize smooth harmonic-like Mel excitation + 180°-antiphase-aligned F0 at patch_start=144
+    let f0_hz = (380.5_f64 * 44_100.0 / (144.0 * 512.0)) as f32; // ~227.6 Hz
+    let mut f0 = vec![f0_hz; total_frames];
+    for t in 0..total_frames {
+        for m in 0..128 {
+            let f1 = (-((m as f32 - 22.0).powi(2)) / 36.0).exp();
+            let f2 = 0.7 * (-((m as f32 - 48.0).powi(2)) / 64.0).exp();
+            mel[[m, t]] = -4.5 + 3.2 * (f1 + f2);
+        }
+    }
+
+    let cache = PhraseWaveformPatchCache::default();
+    let track_path = Path::new("C:/Temp/real_nsf_hifigan_track.wav");
+
+    let (wav_init, out_init) = synthesize_phrase_waveform_incremental(
+        &cache,
+        track_path,
+        true,
+        mel.view(),
+        &f0,
+        hop_size,
+        44_100,
+        1.0,
+        |m, f| {
+            vocoder
+                .synthesize_mels_by_frames(m, f)
+                .map_err(|e| e.to_string())
+        },
+    )
+    .unwrap();
+    assert_eq!(out_init, PhraseVocodeOutcome::FullVocode { total_frames });
+    assert_eq!(wav_init.len(), total_frames * hop_size);
+
+    // Edit 16 middle frames `[172..188)` (+15 cents F0 + vowel formant shift)
+    for t in 172..188 {
+        f0[t] *= 2.0_f32.powf(15.0 / 1200.0);
+        for m in 20..70 {
+            mel[[m, t]] += 0.4;
+        }
+    }
+
+    let (wav_patched, out_patch) = synthesize_phrase_waveform_incremental(
+        &cache,
+        track_path,
+        true,
+        mel.view(),
+        &f0,
+        hop_size,
+        44_100,
+        1.0,
+        |m, f| {
+            vocoder
+                .synthesize_mels_by_frames(m, f)
+                .map_err(|e| e.to_string())
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        out_patch,
+        PhraseVocodeOutcome::IncrementalPatch {
+            windows: 1,
+            patched_frames: 72,
+            total_frames: 360
+        }
+    ));
+    assert_eq!(wav_patched.len(), total_frames * hop_size);
+
+    let wav_full_ref = vocoder.synthesize_mels_by_frames(mel.view(), &f0).unwrap();
+    assert_eq!(wav_patched.len(), wav_full_ref.len());
+
+    // Verify real PC-NSF-HiFiGAN left & right blend zones have zero phase-cancellation dip and zero clicks!
+    let rms = |s: &[f32]| -> f64 {
+        (s.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / (s.len() as f64)).sqrt()
+    };
+    let left_s0 = (172 - BLEND_FRAMES) * hop_size;
+    let left_s1 = 172 * hop_size;
+    let right_s0 = 188 * hop_size;
+    let right_s1 = (188 + BLEND_FRAMES) * hop_size;
+
+    let left_rms_ratio =
+        rms(&wav_patched[left_s0..left_s1]) / rms(&wav_full_ref[left_s0..left_s1]).max(1e-9);
+    let right_rms_ratio =
+        rms(&wav_patched[right_s0..right_s1]) / rms(&wav_full_ref[right_s0..right_s1]).max(1e-9);
+    assert!(
+        (0.88..=1.12).contains(&left_rms_ratio) && (0.88..=1.12).contains(&right_rms_ratio),
+        "real PC-NSF-HiFiGAN blend zone RMS dip: left_ratio={left_rms_ratio:.3}, right_ratio={right_rms_ratio:.3}"
+    );
+
+    let max_step = |s: &[f32]| -> f32 {
+        s.windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max)
+    };
+    let nat_step = max_step(&wav_full_ref[left_s0 - 2048..right_s1 + 2048]);
+    let patch_step = max_step(&wav_patched[left_s0 - 256..right_s1 + 256]);
+    assert!(
+        patch_step <= nat_step * 1.20,
+        "real PC-NSF-HiFiGAN splice click: patch_step={patch_step} vs nat_step={nat_step}"
+    );
+}

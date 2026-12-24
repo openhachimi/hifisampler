@@ -5,6 +5,7 @@ pub mod beacon;
 pub mod cache_locks;
 pub mod cli;
 pub mod config;
+pub mod incremental_phrase;
 pub mod lock;
 pub mod phrase_mgr;
 pub mod pipeline;
