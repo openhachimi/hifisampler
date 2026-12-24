@@ -11,6 +11,7 @@ pub mod pipeline;
 pub mod resampler;
 pub mod routes;
 pub mod stats;
+pub mod vb_profile;
 
 use cli::{apply_managed_runtime_config, parse_server_cli_args};
 use config::{load_server_config, resolve_server_root};

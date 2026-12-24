@@ -32,6 +32,7 @@ processing:
   neural_pitch_formant: true
   neural_style_adapter: true
   coart_morph: true
+  intra_vb_anchor: true
 
 performance:
   max_workers: 2

@@ -13,6 +13,7 @@ use crate::resampler::{
     build_feature_cache_path, OnnxRunner, ResampleEngine, ResampleError, ResampleJob,
 };
 use crate::stats::{ResampleStats, StatsCollector};
+use crate::vb_profile::VoicebankProfileStore;
 use hifi_core::audio::{
     read_wav_with_target_rate, resolve_audio_path, write_wav, AudioBuffer, AudioError,
 };
@@ -187,6 +188,7 @@ pub struct RealResampleEngine {
     pub onnx: Arc<dyn OnnxRunner>,
     pub note_prep_cache: Arc<Mutex<NotePrepCache>>,
     pub phrase_sessions: Mutex<PhraseSessionStore>,
+    pub vb_profiles: VoicebankProfileStore,
     backfill_shared: Arc<BackfillShared>,
     backfill_tx: Option<Sender<BackfillTask>>,
     backfill_worker: Mutex<Option<JoinHandle<()>>>,
@@ -276,6 +278,7 @@ impl RealResampleEngine {
             onnx,
             note_prep_cache,
             phrase_sessions: Mutex::new(PhraseSessionStore::default()),
+            vb_profiles: VoicebankProfileStore::new(),
             backfill_shared,
             backfill_tx: worker.is_some().then_some(tx),
             backfill_worker: Mutex::new(worker),
@@ -290,7 +293,8 @@ impl RealResampleEngine {
         let mode_bits = (self.config.loop_mode as u8)
             | ((sustain_on as u8) << 1)
             | ((style_on as u8) << 2)
-            | ((pf_on as u8) << 3);
+            | ((pf_on as u8) << 3)
+            | ((self.config.intra_vb_anchor as u8) << 4);
         SidecarConfigFingerprint {
             sample_rate: self.config.sample_rate,
             hop_size: self.config.hop_size as u32,
@@ -415,11 +419,31 @@ impl RealResampleEngine {
         let lock = self.cache_manager.get_lock(&features_path);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
+        let is_neutral_base = eff_flags.hb() == 100
+            && eff_flags.hv() == 100
+            && eff_flags.ht() == 0
+            && eff_flags.ho() == 0
+            && eff_flags.hr() == 0
+            && eff_flags.gender() == 0;
+
         if let Some(hit) = self.cache_manager.load_features_cache_arc(
             &features_path,
             force_generate,
             Some(&job.in_file),
         ) {
+            if self.config.intra_vb_anchor {
+                if is_neutral_base {
+                    self.vb_profiles.register_base_mel(
+                        &job.in_file,
+                        hit.mel_origin.view(),
+                        Some(&self.mel_analyzer),
+                        false,
+                    );
+                } else {
+                    self.vb_profiles
+                        .ensure_indexed(&job.in_file, Some(&self.mel_analyzer));
+                }
+            }
             return Ok((hit, true, false, 0));
         }
 
@@ -557,6 +581,20 @@ impl RealResampleEngine {
             )
             .map_err(|e| ResampleError::Internal(e.to_string()))?;
 
+        if self.config.intra_vb_anchor {
+            if is_neutral_base {
+                self.vb_profiles.register_base_mel(
+                    &job.in_file,
+                    saved.mel_origin.view(),
+                    Some(&self.mel_analyzer),
+                    force_generate,
+                );
+            } else {
+                self.vb_profiles
+                    .ensure_indexed(&job.in_file, Some(&self.mel_analyzer));
+            }
+        }
+
         Ok((saved, false, hnsep_cache_hit, input_samples))
     }
 
@@ -589,9 +627,26 @@ impl RealResampleEngine {
             neural_sweet_spot: self.neural_sustain_enabled() && !job.flags.he_loop(),
         };
 
-        let resampled =
+        let mut resampled =
             resample_mel_and_pitch(features.mel_origin.view(), &pitchbend_i32, &time_params)
                 .map_err(|e| ResampleError::Internal(e.to_string()))?;
+
+        if self.config.intra_vb_anchor {
+            // If `g` was baked into `mel_origin` (when `PitchFormantSession` is inactive), pass
+            // the apparent comb shift `g * 0.06` semitones so comb-estimated `f0_src` unshifts cleanly.
+            let baked_gender_st = if self.neural_pitch_formant_enabled() {
+                0.0
+            } else {
+                (job.flags.gender() as f32) * 0.06
+            };
+            self.vb_profiles.apply_cross_pitch_anchor(
+                &job.in_file,
+                features.mel_origin.view(),
+                baked_gender_st,
+                &mut resampled.mel_render,
+                &resampled.f0_render,
+            );
+        }
 
         let hg_active = job.flags.hg() > 0;
         let fry_ctx = if self.config.auto_vocal_fry && !hg_active {
