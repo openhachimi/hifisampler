@@ -2,6 +2,7 @@
 //! silence pitch bridging, and context padding for zero-boundary-artifact vocoding.
 
 use crate::coart::{morph_mel_power_into, CoartConfig, DEFAULT_SIBILANT_CUTOFF_HZ};
+use crate::dynamic_expr::apply_phrase_dynamic_expressions;
 use crate::pitch::midi_to_hz;
 use hifi_core::wavtool::WavtoolEnvelope;
 use ndarray::Array2;
@@ -34,6 +35,10 @@ pub struct PhraseNoteMelSlice {
     pub anchor_start_sec: f64,
     pub anchor_end_sec: f64,
     pub sustain_edit_start_sec: Option<f64>,
+    /// Normalized dynamic expression coupling `Hd / 100.0` in `[-1..1]` (`0.0` = disabled / bit-exact static).
+    pub dynamic_expr: f32,
+    /// Optional 64-bit source voicebank sample identifier enabling same-source slur PCHIP coalescing.
+    pub source_id: Option<u64>,
 }
 
 /// Timeline item supplied in wavtool execution order.
@@ -788,6 +793,23 @@ pub fn build_spliced_phrase_mel_and_f0_with_options(
         }
     }
 
+    // Apply same-source/voiced-legato slur PCHIP expression spline coalescing and `Hd` dynamic
+    // expression coupling (strictly zero-op / bit-identical when Hd == 0 and no slur steps vary).
+    let island_ht: Vec<(bool, bool)> = entries.iter().map(|e| (e.is_head, e.is_tail)).collect();
+    apply_phrase_dynamic_expressions(
+        layout,
+        &mel_indices,
+        &island_ht,
+        &pitch_active,
+        &voiced_active,
+        &mut style_ctrl_out,
+        &mut gender_ctrl_out,
+        pad,
+        active_frames,
+        hop_size,
+        sample_rate,
+    );
+
     // Replicate edge style & gender controls across front and tail context pad frames
     for p in 0..pad {
         for c_idx in 0..5 {
@@ -977,6 +999,8 @@ mod tests {
             anchor_start_sec: 0.0,
             anchor_end_sec: (dur_ms / 1000.0).min(0.25),
             sustain_edit_start_sec: None,
+            dynamic_expr: 0.0,
+            source_id: None,
         }
     }
 
@@ -1129,6 +1153,8 @@ mod tests {
             anchor_start_sec: new_start_sec,
             anchor_end_sec: new_start_sec + 0.15,
             sustain_edit_start_sec: None,
+            dynamic_expr: 0.0,
+            source_id: None,
         };
 
         let layout = layout_phrase_timeline(&[PhraseTimelineItem::MelNote(slice)], sr);
@@ -1316,6 +1342,193 @@ mod tests {
                 morphed.mel[[m, steady_col]].to_bits(),
                 legacy.mel[[m, steady_col]].to_bits()
             );
+        }
+    }
+
+    #[test]
+    fn same_source_slur_pchip_coalescing_eliminates_steps_without_overshoot() {
+        let sr = 44_100u32;
+        let hop = 512usize;
+        let n_mels = 4usize;
+
+        let make_slur_note =
+            |ht: f32, hg: f32, g: f32, ovr_ms: f64, src_id: Option<u64>| -> PhraseTimelineItem {
+                let mut s = make_constant_slice(
+                    n_mels,
+                    60,
+                    -1.5,
+                    64.0,
+                    300.0,
+                    WavtoolEnvelope {
+                        p2_ms: ovr_ms.max(10.0),
+                        p3_ms: 50.0,
+                        v1: 0.0,
+                        v2: 100.0,
+                        v3: 100.0,
+                        v4: 0.0,
+                        ovr_ms,
+                        ..WavtoolEnvelope::default()
+                    },
+                );
+                s.style_ctrl = [ht, 0.0, 0.0, 0.0, hg];
+                s.gender_ctrl = g;
+                s.source_id = src_id;
+                PhraseTimelineItem::MelNote(s)
+            };
+
+        // 3-note stepped slur: Ht 0.0 -> 0.4 -> 0.8, HG 0.0 -> 0.2 -> 0.6, gender 0.0 -> -0.3 -> -0.7
+        let items = vec![
+            make_slur_note(0.0, 0.0, 0.0, 0.0, Some(0xCAFE_1234)),
+            make_slur_note(0.4, 0.2, -0.3, 50.0, Some(0xCAFE_1234)),
+            make_slur_note(0.8, 0.6, -0.7, 50.0, Some(0xCAFE_1234)),
+        ];
+        let layout = layout_phrase_timeline(&items, sr);
+        let spliced = build_spliced_phrase_mel_and_f0(&layout, n_mels, hop, sr).unwrap();
+
+        let pad = PHRASE_PAD_FRAMES;
+        let act = spliced.active_frames;
+        let mut prev_ht = spliced.style_ctrl[[0, pad]];
+        let mut prev_hg = spliced.style_ctrl[[4, pad]];
+        let mut prev_g = spliced.gender_ctrl[pad];
+
+        for f in 0..act {
+            let col = pad + f;
+            let ht = spliced.style_ctrl[[0, col]];
+            let hg = spliced.style_ctrl[[4, col]];
+            let g = spliced.gender_ctrl[col];
+            assert!((0.0..=0.8).contains(&ht), "Ht overshot [0, 0.8]: {ht}");
+            assert!((0.0..=0.6).contains(&hg), "HG overshot [0, 0.6]: {hg}");
+            assert!((-0.7..=0.0).contains(&g), "gender overshot [-0.7, 0]: {g}");
+            assert!(
+                ht + 1e-6 >= prev_ht,
+                "Ht non-monotonic at f={f}: {ht} < {prev_ht}"
+            );
+            assert!(
+                hg + 1e-6 >= prev_hg,
+                "HG non-monotonic at f={f}: {hg} < {prev_hg}"
+            );
+            assert!(
+                g - 1e-6 <= prev_g,
+                "gender non-monotonic at f={f}: {g} > {prev_g}"
+            );
+            // Unvaried channels must remain exact 0.0
+            assert_eq!(spliced.style_ctrl[[1, col]].to_bits(), 0.0_f32.to_bits());
+            assert_eq!(spliced.style_ctrl[[2, col]].to_bits(), 0.0_f32.to_bits());
+            assert_eq!(spliced.style_ctrl[[3, col]].to_bits(), 0.0_f32.to_bits());
+            prev_ht = ht;
+            prev_hg = hg;
+            prev_g = g;
+        }
+
+        // Across Note 2's non-overlapped interior [310ms..490ms], PCHIP must glide continuously
+        // rather than stalling on a flat 0.4 boxcar shelf!
+        let thop_ms = (hop as f64) * 1000.0 / (sr as f64);
+        let f_n2_early = ((320.0 / thop_ms).floor() as usize).min(act - 1);
+        let f_n2_late = ((470.0 / thop_ms).floor() as usize).min(act - 1);
+        let ht_early = spliced.style_ctrl[[0, pad + f_n2_early]];
+        let ht_late = spliced.style_ctrl[[0, pad + f_n2_late]];
+        assert!(
+            ht_late - ht_early > 0.12,
+            "Expected continuous PCHIP progression across Note 2 interior, got early={ht_early} late={ht_late}"
+        );
+    }
+
+    #[test]
+    fn phrase_hd_modulates_envelope_and_pitch_without_seam_dip_and_clamps_bounds() {
+        let sr = 44_100u32;
+        let hop = 512usize;
+        let n_mels = 4usize;
+
+        let mut s1 = make_constant_slice(
+            n_mels,
+            60,
+            -1.5,
+            60.0,
+            320.0,
+            WavtoolEnvelope {
+                p1_ms: 0.0,
+                p2_ms: 45.0,
+                p3_ms: 60.0,
+                v1: 0.0,
+                v2: 100.0,
+                v3: 100.0,
+                v4: 0.0,
+                ovr_ms: 0.0,
+                p4_ms: 0.0,
+                p5_v5: None,
+            },
+        );
+        s1.dynamic_expr = 0.85;
+
+        let mut s2 = make_constant_slice(
+            n_mels,
+            60,
+            -1.5,
+            72.0,
+            320.0,
+            WavtoolEnvelope {
+                p1_ms: 0.0,
+                p2_ms: 60.0,
+                p3_ms: 55.0,
+                v1: 0.0,
+                v2: 135.0,
+                v3: 135.0,
+                v4: 0.0,
+                ovr_ms: 60.0,
+                p4_ms: 0.0,
+                p5_v5: None,
+            },
+        );
+        s2.dynamic_expr = 0.85;
+
+        let layout = layout_phrase_timeline(
+            &[
+                PhraseTimelineItem::MelNote(s1),
+                PhraseTimelineItem::MelNote(s2),
+            ],
+            sr,
+        );
+        let spliced = build_spliced_phrase_mel_and_f0(&layout, n_mels, hop, sr).unwrap();
+        let pad = PHRASE_PAD_FRAMES;
+        let act = spliced.active_frames;
+
+        // Soft outer attack (frame 0) vs loud high Note 2 core vs soft outer release (last frame)
+        let f_high_core =
+            ((420.0 * sr as f64 / (1000.0 * hop as f64)).floor() as usize).min(act - 1);
+        let ht_atk = spliced.style_ctrl[[0, pad]];
+        let hb_atk = spliced.style_ctrl[[3, pad]];
+        let ht_peak = spliced.style_ctrl[[0, pad + f_high_core]];
+        let hr_peak = spliced.style_ctrl[[2, pad + f_high_core]];
+        let hb_peak = spliced.style_ctrl[[3, pad + f_high_core]];
+        let hb_rel = spliced.style_ctrl[[3, pad + act - 1]];
+
+        assert!(
+            ht_atk < 0.0 && hb_atk > 0.08,
+            "Soft attack should be breathy & lax: ht={ht_atk}, hb={hb_atk}"
+        );
+        assert!(
+            ht_peak > 0.20 && hr_peak > 0.15 && hb_peak < -0.15,
+            "Loud high peak should tighten & brighten: ht={ht_peak}, hr={hr_peak}, hb={hb_peak}"
+        );
+        assert!(
+            hb_rel > 0.05,
+            "Soft release should increase breathiness: hb={hb_rel}"
+        );
+
+        // Extreme base + Hd=1.0 must stay strictly clamped within [-1, 1] and [0, 1]
+        let mut hot =
+            make_constant_slice(n_mels, 40, -1.0, 84.0, 200.0, WavtoolEnvelope::default());
+        hot.style_ctrl = [0.95, -0.98, 0.95, -0.95, 1.0];
+        hot.dynamic_expr = 1.0;
+        let hot_layout = layout_phrase_timeline(&[PhraseTimelineItem::MelNote(hot)], sr);
+        let hot_spliced = build_spliced_phrase_mel_and_f0(&hot_layout, n_mels, hop, sr).unwrap();
+        for col in 0..hot_spliced.style_ctrl.ncols() {
+            for r in 0..4 {
+                let v = hot_spliced.style_ctrl[[r, col]];
+                assert!((-1.0..=1.0).contains(&v), "row {r} out of [-1, 1]: {v}");
+            }
+            let hg = hot_spliced.style_ctrl[[4, col]];
+            assert!((0.0..=1.0).contains(&hg), "hg out of [0, 1]: {hg}");
         }
     }
 }

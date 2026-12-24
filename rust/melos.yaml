@@ -72,6 +72,16 @@ expressions:
     is_flag: true
     flag: HG
     skip_output_if_default: true
+  Hd:
+    name: dynamic expression (melos)
+    abbr: Hd
+    type: Numerical
+    min: -100
+    max: 100
+    default_value: 0
+    is_flag: true
+    flag: Hd
+    skip_output_if_default: true
   norm:
     name: normalize
     abbr: norm

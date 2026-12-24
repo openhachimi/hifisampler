@@ -1278,3 +1278,218 @@ fn v03_neural_style_and_sustain_coart_collapse_base_cache_and_run_single_phrase_
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+struct StyleCaptureMockOnnx {
+    captured_style: std::sync::Mutex<Vec<Array2<f32>>>,
+}
+
+impl StyleCaptureMockOnnx {
+    fn new() -> Self {
+        Self {
+            captured_style: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_last_style(&self) -> Array2<f32> {
+        self.captured_style
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("Expected StyleAdapterSession call")
+    }
+}
+
+impl OnnxRunner for StyleCaptureMockOnnx {
+    fn hnsep_uses_gpu(&self) -> bool {
+        false
+    }
+
+    fn vocoder_uses_gpu(&self) -> bool {
+        false
+    }
+
+    fn has_style_adapter(&self) -> bool {
+        true
+    }
+
+    fn run_hnsep_mask(&self, stft_tensor: &Array4<f32>) -> Result<Array4<f32>, ResampleError> {
+        let (_, _, f, t) = stft_tensor.dim();
+        Ok(Array4::<f32>::from_elem((1, 2, f, t), 0.5))
+    }
+
+    fn run_style_adapter(
+        &self,
+        mel_in: ArrayView2<f32>,
+        _f0_hz: &[f32],
+        style_ctrl: ArrayView2<f32>,
+    ) -> Result<(Array2<f32>, Array2<f32>), ResampleError> {
+        self.captured_style
+            .lock()
+            .unwrap()
+            .push(style_ctrl.to_owned());
+        let frames = mel_in.ncols();
+        let mut mel_out = mel_in.to_owned();
+        for t in 0..frames {
+            let delta =
+                0.12 * style_ctrl[[0, t]] + 0.08 * style_ctrl[[2, t]] - 0.06 * style_ctrl[[3, t]];
+            for m in 0..mel_out.nrows() {
+                mel_out[[m, t]] += delta;
+            }
+        }
+        Ok((mel_out, Array2::<f32>::zeros((3, frames))))
+    }
+
+    fn run_vocoder(&self, mel: ArrayView2<f32>, f0: &[f32]) -> Result<Vec<f32>, ResampleError> {
+        let hop = 512usize;
+        let total = f0.len().max(1) * hop;
+        let out: Vec<f32> = (0..total)
+            .map(|i| {
+                let col = (i / hop).min(mel.ncols().saturating_sub(1));
+                let amp = (mel[[0, col]] * 0.05).exp().clamp(0.05, 0.5);
+                amp * (2.0 * PI * 330.0 * (i as f32) / 44100.0).sin()
+            })
+            .collect();
+        Ok(out)
+    }
+}
+
+#[test]
+fn dynamic_expr_hd_zero_point_single_note_phrase_pchip_and_melos_yaml_manifest() {
+    // 1. Validate rust/melos.yaml parses cleanly and declares Hd (-100..=100, default 0)
+    let manifest_path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../melos.yaml");
+    let yaml_raw = fs::read_to_string(&manifest_path).expect("rust/melos.yaml readable");
+    let yaml_doc: serde_yaml::Value =
+        serde_yaml::from_str(&yaml_raw).expect("rust/melos.yaml must be valid YAML");
+    let hd_entry = &yaml_doc["expressions"]["Hd"];
+    assert_eq!(hd_entry["flag"].as_str(), Some("Hd"));
+    assert_eq!(hd_entry["min"].as_i64(), Some(-100));
+    assert_eq!(hd_entry["max"].as_i64(), Some(100));
+    assert_eq!(hd_entry["default_value"].as_i64(), Some(0));
+    assert_eq!(hd_entry["is_flag"].as_bool(), Some(true));
+    assert_eq!(hd_entry["skip_output_if_default"].as_bool(), Some(true));
+
+    let tmp = std::env::temp_dir().join(format!("melos_dyn_expr_e2e_{}", Uuid::new_v4()));
+    fs::create_dir_all(&tmp).unwrap();
+    let in_wav = tmp.join("vowel_a.wav");
+    generate_sine_wav(&in_wav, 0.60);
+
+    let onnx = Arc::new(StyleCaptureMockOnnx::new());
+    let engine = RealResampleEngine::new(
+        ServerConfig::default(),
+        Arc::clone(&onnx) as Arc<dyn OnnxRunner>,
+    )
+    .unwrap();
+    let stats = StatsCollector::default();
+
+    // 2. Single-note Hd=0 bit-exact identity vs omitted Hd, and Hd=85 frame-rate activation (even at Ht0)
+    let single_no_hd = tmp.join("single_no_hd.wav");
+    let mut args_no_hd = make_resampler_args(&in_wav, &single_no_hd, "D4", "350");
+    args_no_hd[4] = "Ht35P0".to_string();
+    engine.resample(&args_no_hd, &stats).unwrap();
+    let ctrl_no_hd = onnx.take_last_style();
+
+    let single_hd0 = tmp.join("single_hd0.wav");
+    let mut args_hd0 = make_resampler_args(&in_wav, &single_hd0, "D4", "350");
+    args_hd0[4] = "Ht35Hd0P0".to_string();
+    engine.resample(&args_hd0, &stats).unwrap();
+    let ctrl_hd0 = onnx.take_last_style();
+
+    assert_eq!(ctrl_no_hd.dim(), ctrl_hd0.dim());
+    for (a, b) in ctrl_no_hd.iter().zip(ctrl_hd0.iter()) {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "Single-note Hd=0 must be bit-identical"
+        );
+    }
+    assert_eq!(
+        fs::read(&single_no_hd).unwrap(),
+        fs::read(&single_hd0).unwrap()
+    );
+
+    let single_hd85 = tmp.join("single_hd85.wav");
+    let mut args_hd85 = make_resampler_args(&in_wav, &single_hd85, "G4", "350");
+    args_hd85[4] = "Hd85P0".to_string();
+    engine.resample(&args_hd85, &stats).unwrap();
+    let ctrl_hd85 = onnx.take_last_style();
+    let min_ht = ctrl_hd85
+        .row(0)
+        .iter()
+        .copied()
+        .fold(f32::INFINITY, f32::min);
+    let max_ht = ctrl_hd85
+        .row(0)
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_ht - min_ht > 0.12,
+        "Single-note Hd85 must produce time-varying Ht(t) curve, got range [{min_ht}, {max_ht}]"
+    );
+    assert!(ctrl_hd85.row(3).iter().any(|&hb| hb > 0.05));
+    assert!(ctrl_hd85.row(3).iter().any(|&hb| hb < -0.05));
+
+    // 3. Multi-note /phrase/prepare + /phrase/wavtool sidecar round-trip with same-source PCHIP slur
+    let n1 = tmp.join("slur1.wav");
+    let n2 = tmp.join("slur2.wav");
+    let n3 = tmp.join("slur3.wav");
+    let mut p_args1 = make_resampler_args(&in_wav, &n1, "C4", "300");
+    p_args1[4] = "Ht0HG0P0".to_string();
+    let mut p_args2 = make_resampler_args(&in_wav, &n2, "D4", "300");
+    p_args2[4] = "Ht40HG25P0".to_string();
+    let mut p_args3 = make_resampler_args(&in_wav, &n3, "E4", "300");
+    p_args3[4] = "Ht80HG60P0".to_string();
+
+    engine.prepare_phrase_note(&p_args1, &stats).unwrap();
+    engine.prepare_phrase_note(&p_args2, &stats).unwrap();
+    engine.prepare_phrase_note(&p_args3, &stats).unwrap();
+
+    // Evict L1 RAM cache to force disk .melos sidecar deserialization of `source_id` & `hd`!
+    engine.note_prep_cache.lock().unwrap().remove(&n1);
+    engine.note_prep_cache.lock().unwrap().remove(&n2);
+    engine.note_prep_cache.lock().unwrap().remove(&n3);
+
+    let out_slur = tmp.join("slur_phrase.wav");
+    for (idx, (nw, ovr, commit)) in [(&n1, 0.0, false), (&n2, 50.0, false), (&n3, 50.0, true)]
+        .into_iter()
+        .enumerate()
+    {
+        engine
+            .process_wavtool_step(
+                WavtoolStepRequest {
+                    output_file: out_slur.to_string_lossy().to_string(),
+                    input_file: nw.to_string_lossy().to_string(),
+                    stp_ms: 0.0,
+                    dur_ms: 280.0,
+                    envelope: env_tokens(ovr),
+                    commit,
+                    batch_id: Some(42),
+                    expected_steps: Some(3),
+                    fallback_resampler_args: None,
+                    force_direct_audio: false,
+                    request_id: Some(100 + idx as u64),
+                },
+                &stats,
+            )
+            .unwrap();
+    }
+    engine.flush_background_tasks();
+
+    let slur_ctrl = onnx.take_last_style();
+    let cols = slur_ctrl.ncols();
+    let mut prev_ht = slur_ctrl[[0, 0]];
+    let mut prev_hg = slur_ctrl[[4, 0]];
+    for t in 0..cols {
+        let ht = slur_ctrl[[0, t]];
+        let hg = slur_ctrl[[4, t]];
+        assert!((0.0..=0.8 + 1e-6).contains(&ht), "Slur Ht overshot: {ht}");
+        assert!((0.0..=0.6 + 1e-6).contains(&hg), "Slur HG overshot: {hg}");
+        assert!(ht + 1e-6 >= prev_ht, "Slur Ht non-monotonic at col={t}");
+        assert!(hg + 1e-6 >= prev_hg, "Slur HG non-monotonic at col={t}");
+        prev_ht = ht;
+        prev_hg = hg;
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

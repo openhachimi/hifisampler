@@ -139,6 +139,26 @@ pub fn normalize_path_key(path: &Path) -> String {
     }
 }
 
+/// Computes a deterministic non-zero 64-bit FNV-1a identifier for a voicebank source audio path,
+/// enabling same-source slur PCHIP expression coalescing across split notes.
+#[inline]
+pub fn compute_source_sample_id(in_file: &Path) -> u64 {
+    let norm = normalize_path_key(in_file);
+    if norm.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in norm.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
 /// Prepared acoustic payload for a single note without needing a prior GPU vocoder run.
 #[derive(Debug, Clone)]
 pub struct PreparedNote {
@@ -174,6 +194,10 @@ pub struct PreparedNote {
     pub anchor_start_sec: f64,
     pub anchor_end_sec: f64,
     pub sustain_edit_start_sec: Option<f64>,
+    /// Raw UTAU `Hd` dynamic expression coupling flag (`-100..=100`, default `0`).
+    pub hd: i32,
+    /// Deterministic 64-bit FNV-1a identifier of the underlying voicebank source WAV (`0` if unknown).
+    pub source_id: u64,
 }
 
 /// Binary `MELOSNT2` sidecar serialization errors.
@@ -384,13 +408,15 @@ pub fn save_note_sidecar(path: &Path, note: &PreparedNote) -> Result<(), Sidecar
             write_f64_slice(&mut w, &fry.f0_eff)?;
         }
 
-        // Trailing 48-byte Melos v0.3/v0.4 neural metadata block (`flags_buf[3] & 1 == 1`)
+        // Trailing Melos v0.3/v0.4 neural metadata block (`flags_buf[3] & 1 == 1`: 48 bytes base + 12 bytes dynamic-expr ext)
         write_f32_slice(&mut w, &note.style_ctrl)?;
         w.write_all(&note.anchor_start_sec.to_le_bytes())?;
         w.write_all(&note.anchor_end_sec.to_le_bytes())?;
         let sustain_tag = note.sustain_edit_start_sec.unwrap_or(-1.0);
         w.write_all(&sustain_tag.to_le_bytes())?;
         w.write_all(&note.gender_ctrl.to_le_bytes())?;
+        w.write_all(&note.hd.clamp(-100, 100).to_le_bytes())?;
+        w.write_all(&note.source_id.to_le_bytes())?;
         w.flush()?;
     }
 
@@ -567,45 +593,64 @@ pub fn load_note_sidecar_with_fingerprint(
         None
     };
 
-    let (style_ctrl, gender_ctrl, anchor_start_sec, anchor_end_sec, sustain_edit_start_sec) =
-        if has_v03_meta {
-            let sc_vec = read_f32_vec(&mut r, 5)?;
-            let mut sc = [0.0_f32; 5];
-            sc.copy_from_slice(&sc_vec);
-            let a_s = read_f64_le(&mut r)?;
-            let a_e = read_f64_le(&mut r)?;
-            let sus_raw = read_f64_le(&mut r)?;
-            if !a_s.is_finite() || !a_e.is_finite() || !sus_raw.is_finite() {
-                return Err(SidecarError::Invalid(
-                    "Non-finite v0.3 neural bounds".into(),
-                ));
-            }
-            let g_ctrl = if file_len >= expected_bytes.saturating_add(4) {
-                let mut g_buf = [0u8; 4];
-                if r.read_exact(&mut g_buf).is_ok() {
-                    let g = f32::from_le_bytes(g_buf);
-                    if g.is_finite() {
-                        g.clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    }
+    let (
+        style_ctrl,
+        gender_ctrl,
+        anchor_start_sec,
+        anchor_end_sec,
+        sustain_edit_start_sec,
+        hd,
+        source_id,
+    ) = if has_v03_meta {
+        let sc_vec = read_f32_vec(&mut r, 5)?;
+        let mut sc = [0.0_f32; 5];
+        sc.copy_from_slice(&sc_vec);
+        let a_s = read_f64_le(&mut r)?;
+        let a_e = read_f64_le(&mut r)?;
+        let sus_raw = read_f64_le(&mut r)?;
+        if !a_s.is_finite() || !a_e.is_finite() || !sus_raw.is_finite() {
+            return Err(SidecarError::Invalid(
+                "Non-finite v0.3 neural bounds".into(),
+            ));
+        }
+        let g_ctrl = if file_len >= expected_bytes.saturating_add(4) {
+            let mut g_buf = [0u8; 4];
+            if r.read_exact(&mut g_buf).is_ok() {
+                let g = f32::from_le_bytes(g_buf);
+                if g.is_finite() {
+                    g.clamp(-1.0, 1.0)
                 } else {
                     0.0
                 }
             } else {
                 0.0
-            };
-            let sus = (sus_raw >= 0.0).then_some(sus_raw);
-            (sc, g_ctrl, a_s, a_e, sus)
+            }
         } else {
-            (
-                [0.0, 0.0, 0.0, 0.0, (hg.clamp(0, 100) as f32) / 100.0],
-                0.0,
-                new_start,
-                (new_start + 0.20).min(new_end),
-                None,
-            )
+            0.0
         };
+        let hd_val = if file_len >= expected_bytes.saturating_add(8) {
+            read_i32_le(&mut r).map(|v| v.clamp(-100, 100)).unwrap_or(0)
+        } else {
+            0
+        };
+        let src_id = if file_len >= expected_bytes.saturating_add(16) {
+            read_u64_le(&mut r).unwrap_or(0)
+        } else {
+            0
+        };
+        let sus = (sus_raw >= 0.0).then_some(sus_raw);
+        (sc, g_ctrl, a_s, a_e, sus, hd_val, src_id)
+    } else {
+        (
+            [0.0, 0.0, 0.0, 0.0, (hg.clamp(0, 100) as f32) / 100.0],
+            0.0,
+            new_start,
+            (new_start + 0.20).min(new_end),
+            None,
+            0,
+            0,
+        )
+    };
 
     Ok(Some(PreparedNote {
         mel_render: Arc::new(mel_render),
@@ -630,6 +675,8 @@ pub fn load_note_sidecar_with_fingerprint(
         anchor_start_sec,
         anchor_end_sec,
         sustain_edit_start_sec,
+        hd,
+        source_id,
     }))
 }
 
@@ -1145,6 +1192,12 @@ where
                     anchor_start_sec: prepared.anchor_start_sec,
                     anchor_end_sec: prepared.anchor_end_sec,
                     sustain_edit_start_sec: prepared.sustain_edit_start_sec,
+                    dynamic_expr: if prepared.hd == 0 {
+                        0.0
+                    } else {
+                        (prepared.hd.clamp(-100, 100) as f32 / 100.0).clamp(-1.0, 1.0)
+                    },
+                    source_id: (prepared.source_id != 0).then_some(prepared.source_id),
                 }));
             }
             PhraseStepKind::DirectAudio { .. } | PhraseStepKind::PreRenderedAudio { .. } => {
@@ -1905,6 +1958,8 @@ mod tests {
             anchor_start_sec: 0.02,
             anchor_end_sec: 0.12,
             sustain_edit_start_sec: Some(0.11),
+            hd: -65,
+            source_id: 0x1234_5678_9ABC_DEF0,
         };
 
         save_note_sidecar(&sidecar_path, &note).unwrap();
@@ -1921,6 +1976,8 @@ mod tests {
         assert_eq!(loaded.cut_l, 882);
         assert_eq!(loaded.a_mod, 20);
         assert_eq!(loaded.hg, 15);
+        assert_eq!(loaded.hd, -65);
+        assert_eq!(loaded.source_id, 0x1234_5678_9ABC_DEF0);
         assert_eq!(loaded.fry_ctx.as_ref().unwrap().seed, 777);
         assert_abs_diff_eq!(loaded.a_mod_pitch[0], 70.0, epsilon = 1e-12);
 

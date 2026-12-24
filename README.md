@@ -161,6 +161,8 @@ Import `melos.yaml` in the native OpenUtau client to enable all supported expres
   - Range: `-100` to `100` | Default: `0`
 - **HG:** Growl / distortion effect.
   - Range: `0` to `100` | Default: `0`
+- **Hd:** Frame-rate dynamic expression coupling (couples amplitude envelope & pitch dynamics into smooth per-frame `Ht` tension, `Hr` brightness, and inverse `Hb` breathiness).
+  - Range: `-100` to `100` | Default: `0`
 - **P (`norm`):** Note-level loudness normalization strength targeting -16 LUFS (requires `wave_norm: true`).
   - Range: `0` to `100` | OpenUtau expression default: `86` (CLI fallback default: `100`)
 - **t:** Fine pitch shift in units of 10 cents (`t+10` = +1 semitone).

@@ -2,12 +2,12 @@ use crate::args::is_null_output;
 use crate::cache_locks::{hnsep_disk_cache_path, HnsepCache};
 use crate::config::ServerConfig;
 use crate::phrase_mgr::{
-    cleanup_legacy_whd_dat, compute_resampler_args_hash, is_melos_stub_wav,
-    is_sidecar_fresh_for_wav, load_note_sidecar_with_fingerprint, normalize_path_key,
-    note_sidecar_path, save_note_sidecar, synthesize_phrase_steps_with_neural, write_stub_wav,
-    NotePrepCache, PhraseBatchRequest, PhraseLufsConfig, PhraseNeuralHooks, PhraseRenderResult,
-    PhraseSessionStore, PhraseStepKind, PhraseStepRecord, PreparedNote, SidecarConfigFingerprint,
-    WavtoolStepRequest, MAX_PHRASE_DURATION_MS,
+    cleanup_legacy_whd_dat, compute_resampler_args_hash, compute_source_sample_id,
+    is_melos_stub_wav, is_sidecar_fresh_for_wav, load_note_sidecar_with_fingerprint,
+    normalize_path_key, note_sidecar_path, save_note_sidecar, synthesize_phrase_steps_with_neural,
+    write_stub_wav, NotePrepCache, PhraseBatchRequest, PhraseLufsConfig, PhraseNeuralHooks,
+    PhraseRenderResult, PhraseSessionStore, PhraseStepKind, PhraseStepRecord, PreparedNote,
+    SidecarConfigFingerprint, WavtoolStepRequest, MAX_PHRASE_DURATION_MS,
 };
 use crate::resampler::{
     build_feature_cache_path, OnnxRunner, ResampleEngine, ResampleError, ResampleJob,
@@ -20,8 +20,9 @@ use hifi_core::cache::{stat_sig, CacheManager, CachedFeatures};
 use hifi_core::utau::{pitch_string_to_cents, UtauFlags};
 use hifi_core::wavtool::{take_active_standalone_cursor, WavtoolEnvelope};
 use hifi_dsp::{
-    apply_tension_and_coupling_with_config, resample_mel_and_pitch, HnsepStft, MelConfig,
-    MelSpectrogram, ResampleTimeParams, TensionConfig,
+    apply_tension_and_coupling_with_config, build_single_note_style_ctrl_matrix,
+    resample_mel_and_pitch, HnsepStft, MelConfig, MelSpectrogram, ResampleTimeParams,
+    TensionConfig,
 };
 use hifi_effects::{
     apply_amplitude_modulation, apply_hg_growl, apply_lf_vocal_fry_in_place,
@@ -669,6 +670,12 @@ impl RealResampleEngine {
             } else {
                 resampled.sustain_edit_start_sec
             },
+            hd: if self.neural_style_for_flags(&job.flags) {
+                job.flags.hd()
+            } else {
+                0
+            },
+            source_id: compute_source_sample_id(&job.in_file),
         })
     }
 
@@ -773,31 +780,47 @@ impl RealResampleEngine {
             }
         }
 
-        // 2. Run Single-Note Scheme-3 `StyleAdapterSession` SECOND so `Ht/Ho/Hr/HG` apply uniformly
-        //    across the entire sustained note and `growl_sub` aligns 1:1 with the final Mel!
+        // 2. Run Single-Note Scheme-3 `StyleAdapterSession` SECOND so `Ht/Ho/Hr/HG` (and per-frame
+        //    `Hd` dynamic expression modulation) apply across the entire sustained note and
+        //    `growl_sub` aligns 1:1 with the final Mel!
         if self.config.neural_style_adapter
             && self.onnx.has_style_adapter()
-            && prepared.style_ctrl.iter().any(|&v| v.abs() > 1e-4)
+            && (prepared.style_ctrl.iter().any(|&v| v.abs() > 1e-4) || prepared.hd != 0)
             && n_frames > 0
         {
-            let mut ctrl_mat = Array2::<f32>::zeros((5, n_frames));
-            for (r, &v) in prepared.style_ctrl.iter().enumerate() {
-                ctrl_mat.row_mut(r).fill(v);
-            }
-            match self
-                .onnx
-                .run_style_adapter(mel_work.view(), &f0_work, ctrl_mat.view())
-            {
-                Ok((styled, gr_sub)) => {
-                    mel_work = Cow::Owned(styled);
-                    if prepared.hg > 0 {
-                        single_growl_sub = Some(gr_sub);
+            let dyn_hd = if prepared.hd == 0 {
+                0.0
+            } else {
+                (prepared.hd.clamp(-100, 100) as f32 / 100.0).clamp(-1.0, 1.0)
+            };
+            let ctrl_mat = build_single_note_style_ctrl_matrix(
+                prepared.style_ctrl,
+                dyn_hd,
+                &prepared.pitch_render,
+                &prepared.t_mel,
+                prepared.new_start,
+                prepared.new_end,
+                prepared.volume,
+                self.config.hop_size,
+                self.config.sample_rate,
+                n_frames,
+            );
+            if ctrl_mat.iter().any(|&v| v.abs() > 1e-4) {
+                match self
+                    .onnx
+                    .run_style_adapter(mel_work.view(), &f0_work, ctrl_mat.view())
+                {
+                    Ok((styled, gr_sub)) => {
+                        mel_work = Cow::Owned(styled);
+                        if prepared.hg > 0 {
+                            single_growl_sub = Some(gr_sub);
+                        }
                     }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "Single-note StyleAdapter fallback to unstyled Mel ({n_frames} frames): {err}"
-                    );
+                    Err(err) => {
+                        tracing::warn!(
+                            "Single-note StyleAdapter fallback to unstyled Mel ({n_frames} frames): {err}"
+                        );
+                    }
                 }
             }
         }

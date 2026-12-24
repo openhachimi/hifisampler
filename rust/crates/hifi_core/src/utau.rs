@@ -14,9 +14,9 @@ pub const MAX_PITCH_RLE_COUNT: usize = 131_072;
 pub const MAX_PITCH_TOTAL_POINTS: usize = 262_144;
 
 /// All supported UTAU flags ordered longest-match-first for deterministic scanning.
-pub const ALL_FLAGS: [&str; 26] = [
-    "fe", "fl", "fo", "fv", "fp", "ve", "vo", "Hv", "Hb", "Ht", "Ho", "Hr", "He", "HG", "g", "t",
-    "A", "B", "G", "P", "S", "p", "R", "D", "C", "Z",
+pub const ALL_FLAGS: [&str; 27] = [
+    "fe", "fl", "fo", "fv", "fp", "ve", "vo", "Hv", "Hb", "Ht", "Ho", "Hr", "Hd", "He", "HG", "g",
+    "t", "A", "B", "G", "P", "S", "p", "R", "D", "C", "Z",
 ];
 
 /// Errors occurring when parsing UTAU pitch, note, or tempo values.
@@ -231,8 +231,8 @@ pub fn parse_tempo(tempo: &str) -> Result<f64, UtauError> {
     Ok(parsed.max(1.0))
 }
 
-/// Scans an UTAU flags string using longest-match-first semantics across all 26 flags
-/// (`fe, fl, fo, fv, fp, ve, vo, g, t, A, B, G, P, S, p, R, D, C, Z, Hv, Hb, Ht, Ho, Hr, He, HG`),
+/// Scans an UTAU flags string using longest-match-first semantics across all 27 flags
+/// (`fe, fl, fo, fv, fp, ve, vo, g, t, A, B, G, P, S, p, R, D, C, Z, Hv, Hb, Ht, Ho, Hr, Hd, He, HG`),
 /// after stripping `'/'` separators, matching `flag_re.findall(flags.replace('/', ''))`.
 pub fn find_flags(raw: &str) -> Vec<(String, Option<i32>)> {
     let sanitized = raw.replace('/', "");
@@ -379,6 +379,11 @@ impl UtauFlags {
     /// Growl strength `HG` (default `0`, clamped to `0..=100`).
     pub fn hg(&self) -> i32 {
         self.get_clamped("HG", 0, 0, 100)
+    }
+
+    /// Dynamic expression coupling `Hd` (default `0`, clamped to `-100..=100`).
+    pub fn hd(&self) -> i32 {
+        self.get_clamped("Hd", 0, -100, 100)
     }
 
     /// Force-regeneration `G` flag (`true` if `G` is valueless or non-zero; `false` if absent or `G0`).

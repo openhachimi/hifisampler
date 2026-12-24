@@ -4,6 +4,7 @@
 use thiserror::Error;
 
 pub mod coart;
+pub mod dynamic_expr;
 pub mod hnsep_stft;
 pub mod mel;
 pub mod phrase;
@@ -16,7 +17,10 @@ pub use coart::{
     slaney_mel_bin_center_hz, wasserstein_1d_barycenter_pdf, CoartConfig,
     DEFAULT_SIBILANT_CUTOFF_HZ,
 };
-
+pub use dynamic_expr::{
+    build_single_note_style_ctrl_matrix, compute_dynamic_expr_deltas, detect_slur_coalesce_groups,
+    PchipInterpolator,
+};
 pub use hnsep_stft::{
     apply_bounded_mask, apply_bounded_mask_tensor, constant_pad_1d, hnsep_bounded_mask_multiply,
     istft_1d, periodic_hann_window, reflect_index, reflect_pad_1d, HnsepPrepared, HnsepStft,

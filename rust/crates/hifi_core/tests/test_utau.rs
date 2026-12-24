@@ -161,12 +161,12 @@ fn test_parse_tempo() {
 }
 
 #[test]
-fn test_all_26_flags_and_longest_match_parity_with_python() {
-    assert_eq!(ALL_FLAGS.len(), 26);
+fn test_all_27_flags_and_longest_match_parity_with_python() {
+    assert_eq!(ALL_FLAGS.len(), 27);
 
-    let raw = "/fe1/fl2/fo3/fv4/fp5/ve6/vo7/g-5/t+10/A40/B20/G/P90/S1/p-2/R3/D4/C5/Z6/Hv80/Hb120/Ht-20/Ho+35/Hr-25/He1/HG30";
+    let raw = "/fe1/fl2/fo3/fv4/fp5/ve6/vo7/g-5/t+10/A40/B20/G/P90/S1/p-2/R3/D4/C5/Z6/Hv80/Hb120/Ht-20/Ho+35/Hr-25/Hd65/He1/HG30";
     let parsed_map = parse_flags_map(raw);
-    assert_eq!(parsed_map.len(), 26);
+    assert_eq!(parsed_map.len(), 27);
     assert_eq!(parsed_map.get("fe"), Some(&Some(1)));
     assert_eq!(parsed_map.get("fl"), Some(&Some(2)));
     assert_eq!(parsed_map.get("fo"), Some(&Some(3)));
@@ -191,14 +191,21 @@ fn test_all_26_flags_and_longest_match_parity_with_python() {
     assert_eq!(parsed_map.get("Ht"), Some(&Some(-20)));
     assert_eq!(parsed_map.get("Ho"), Some(&Some(35)));
     assert_eq!(parsed_map.get("Hr"), Some(&Some(-25)));
+    assert_eq!(parsed_map.get("Hd"), Some(&Some(65)));
     assert_eq!(parsed_map.get("He"), Some(&Some(1)));
     assert_eq!(parsed_map.get("HG"), Some(&Some(30)));
 
-    // Longest-match priority: HG50 is HG=50, not G; Hb120 is Hb=120
+    // Longest-match priority: HG50 is HG=50, not G; Hb120 is Hb=120; Hd-45 is Hd=-45, not D
     assert_eq!(find_flags("HG50"), vec![("HG".to_string(), Some(50))]);
     assert_eq!(find_flags("Hb120"), vec![("Hb".to_string(), Some(120))]);
+    assert_eq!(find_flags("Hd-45"), vec![("Hd".to_string(), Some(-45))]);
+    assert_eq!(
+        find_flags("D12Hd+80"),
+        vec![("D".to_string(), Some(12)), ("Hd".to_string(), Some(80))]
+    );
     // First-match-wins per key
     assert_eq!(parse_flags("g-5g15").gender(), -5);
+    assert_eq!(parse_flags("Hd35Hd-90").hd(), 35);
 
     // Valueless flags & defaults
     let default_flags = parse_flags("");
@@ -207,6 +214,10 @@ fn test_all_26_flags_and_longest_match_parity_with_python() {
     assert_eq!(default_flags.ht(), 0);
     assert_eq!(default_flags.ho(), 0);
     assert_eq!(default_flags.hr(), 0);
+    assert_eq!(default_flags.hd(), 0);
+    assert_eq!(parse_flags("Hd").hd(), 0);
+    assert_eq!(parse_flags("Hd250").hd(), 100);
+    assert_eq!(parse_flags("Hd-250").hd(), -100);
     assert_eq!(default_flags.gender(), 0);
     assert!(!default_flags.force_generate());
     assert!(!default_flags.he_loop());

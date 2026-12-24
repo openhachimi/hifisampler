@@ -121,6 +121,12 @@ impl ResampleJob {
             pitch_string,
         })
     }
+
+    /// Normalized dynamic expression coupling `Hd / 100.0` in `[-1.0, 1.0]` (`0.0` when `Hd == 0`).
+    #[inline]
+    pub fn dynamic_expr_ctrl(&self) -> f32 {
+        (self.flags.hd() as f32 / 100.0).clamp(-1.0, 1.0)
+    }
 }
 
 /// Abstract ONNX inference sessions for HN-SEP and PC-NSF-HiFiGAN vocoder.
@@ -283,5 +289,18 @@ mod tests {
         assert_eq!(job.tempo, 1.0);
         assert!(!job.flags.force_generate());
         assert!(!job.flags.he_loop());
+        assert_eq!(job.flags.hd(), 0);
+        assert_eq!(job.dynamic_expr_ctrl().to_bits(), 0.0_f32.to_bits());
+
+        let job_hd = ResampleJob::from_raw_args(&[
+            "in.wav".into(),
+            "out.wav".into(),
+            "C4".into(),
+            "100".into(),
+            "Ht30Hd-75".into(),
+        ])
+        .unwrap();
+        assert_eq!(job_hd.flags.hd(), -75);
+        assert!((job_hd.dynamic_expr_ctrl() - (-0.75)).abs() < 1e-6);
     }
 }
