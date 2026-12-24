@@ -3,11 +3,19 @@
 
 use thiserror::Error;
 
+pub mod coart;
 pub mod hnsep_stft;
 pub mod mel;
 pub mod phrase;
 pub mod pitch;
 pub mod tension;
+
+pub use coart::{
+    hermite_ease, morph_log_mel_frame, morph_log_mel_frame_with_voicing, morph_mel_power_into,
+    morph_mel_power_with_voicing_into, separate_formant_envelope_and_residual, sibilant_cutoff_bin,
+    slaney_mel_bin_center_hz, wasserstein_1d_barycenter_pdf, CoartConfig,
+    DEFAULT_SIBILANT_CUTOFF_HZ,
+};
 
 pub use hnsep_stft::{
     apply_bounded_mask, apply_bounded_mask_tensor, constant_pad_1d, hnsep_bounded_mask_multiply,
@@ -20,8 +28,9 @@ pub use mel::{
     DEFAULT_DRC_CLIP_VAL,
 };
 pub use phrase::{
-    build_spliced_phrase_mel_and_f0, layout_phrase_timeline, mel_island_head_tail,
-    mel_note_unscaled_gain, PhraseLayout, PhraseNoteMelSlice, PhraseSpan, PhraseTimelineItem,
+    build_spliced_phrase_mel_and_f0, build_spliced_phrase_mel_and_f0_with_options,
+    layout_phrase_timeline, mel_island_head_tail, mel_note_unscaled_gain, PhraseLayout,
+    PhraseNoteMelSlice, PhraseSpan, PhraseSpliceOptions, PhraseTimelineItem,
     SplicedPhraseExcitation, PHRASE_PAD_FRAMES,
 };
 pub use pitch::{

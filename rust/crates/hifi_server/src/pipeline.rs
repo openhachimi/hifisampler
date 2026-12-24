@@ -306,6 +306,7 @@ impl RealResampleEngine {
             wave_norm: self.config.wave_norm,
             trim_silence: self.config.trim_silence,
             silence_threshold: self.config.silence_threshold as f64,
+            coart_morph: self.config.coart_morph,
         }
     }
 

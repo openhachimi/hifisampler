@@ -9,8 +9,8 @@ use hifi_core::wavtool::{
     WavtoolEnvelope, SOFT_CLIP_THRESHOLD,
 };
 use hifi_dsp::{
-    build_spliced_phrase_mel_and_f0, layout_phrase_timeline, mel_island_head_tail,
-    PhraseNoteMelSlice, PhraseTimelineItem, PHRASE_PAD_FRAMES,
+    build_spliced_phrase_mel_and_f0_with_options, layout_phrase_timeline, mel_island_head_tail,
+    PhraseNoteMelSlice, PhraseSpliceOptions, PhraseTimelineItem, PHRASE_PAD_FRAMES,
 };
 use hifi_effects::{
     apply_hg_growl_curve, apply_lf_vocal_fry_in_place, apply_lookahead_peak_limit,
@@ -68,12 +68,13 @@ impl Default for SidecarConfigFingerprint {
     }
 }
 
-/// Post-vocoder loudness normalization options applied per `MelNote` span in phrase synthesis.
+/// Post-vocoder loudness normalization & overlap coarticulation options applied in phrase synthesis.
 #[derive(Debug, Clone, Copy)]
 pub struct PhraseLufsConfig {
     pub wave_norm: bool,
     pub trim_silence: bool,
     pub silence_threshold: f64,
+    pub coart_morph: bool,
 }
 
 impl Default for PhraseLufsConfig {
@@ -82,6 +83,7 @@ impl Default for PhraseLufsConfig {
             wave_norm: true,
             trim_silence: true,
             silence_threshold: -52.0,
+            coart_morph: true,
         }
     }
 }
@@ -1178,7 +1180,14 @@ where
     let sr_f = sample_rate.max(1) as f64;
     let thop_sec = (hop_size as f64) / sr_f;
     let mut neural_growl_active: Option<(Vec<f32>, Array2<f32>)> = None;
-    let mut render = match build_spliced_phrase_mel_and_f0(&layout, n_mels, hop_size, sample_rate) {
+    let splice_opts = PhraseSpliceOptions::with_coart_morph(lufs_cfg.coart_morph);
+    let mut render = match build_spliced_phrase_mel_and_f0_with_options(
+        &layout,
+        n_mels,
+        hop_size,
+        sample_rate,
+        splice_opts,
+    ) {
         Some(mut spliced) => {
             let expected_cols = spliced.f0.len();
             let mut ran_sustain = false;

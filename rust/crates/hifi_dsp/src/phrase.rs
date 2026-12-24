@@ -1,6 +1,7 @@
 //! Continuous phrase-level Mel & F0 splicing with partition-of-unity overlap morphing,
 //! silence pitch bridging, and context padding for zero-boundary-artifact vocoding.
 
+use crate::coart::{morph_mel_power_into, CoartConfig, DEFAULT_SIBILANT_CUTOFF_HZ};
 use crate::pitch::midi_to_hz;
 use hifi_core::wavtool::WavtoolEnvelope;
 use ndarray::Array2;
@@ -245,6 +246,30 @@ fn sample_mel_column(mel: &Array2<f32>, pos: f64, out_lin: &mut [f32]) {
     }
 }
 
+/// Interpolates a single natural-log Mel column vector from `[n_mels, n_cols]` at fractional frame `pos`.
+#[inline]
+fn sample_log_mel_column(mel: &Array2<f32>, pos: f64, out_log: &mut [f32]) {
+    let ncols = mel.ncols();
+    if ncols == 0 {
+        out_log.fill(LOG_SILENCE_FLOOR);
+        return;
+    }
+    if ncols == 1 {
+        for (m, dst) in out_log.iter_mut().enumerate() {
+            *dst = mel[[m, 0]];
+        }
+        return;
+    }
+    let clamped = pos.clamp(0.0, (ncols - 1) as f64);
+    let i0 = (clamped.floor() as usize).min(ncols - 1);
+    let i1 = (i0 + 1).min(ncols - 1);
+    let frac = (clamped - i0 as f64) as f32;
+    let w0 = 1.0 - frac;
+    for (m, dst) in out_log.iter_mut().enumerate() {
+        *dst = mel[[m, i0]] * w0 + mel[[m, i1]] * frac;
+    }
+}
+
 /// Interpolates a 1-D MIDI pitch curve at fractional frame `pos`.
 #[inline]
 fn sample_pitch_at(pitch: &[f64], pos: f64) -> f64 {
@@ -351,6 +376,42 @@ pub fn mel_island_head_tail(
     (!has_prev_mel_overlap, !has_next_mel_overlap)
 }
 
+/// Options controlling phrase-level Mel & F0 overlap splicing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhraseSpliceOptions {
+    /// Enable 1D Optimal-Transport formant-trajectory coarticulation morphing across voiced
+    /// cross-note overlaps (`true` by default; `false` preserves exact legacy bin-wise crossfade).
+    pub coart_morph: bool,
+    /// Lowest Mel filterbank frequency in Hz (default `40.0`).
+    pub mel_fmin: f64,
+    /// Highest Mel filterbank frequency in Hz (default `16_000.0`).
+    pub mel_fmax: f64,
+    /// Upper frequency cutoff in Hz above which sibilants bypass frequency warping (`4500.0`).
+    pub sibilant_cutoff_hz: f64,
+}
+
+impl Default for PhraseSpliceOptions {
+    fn default() -> Self {
+        Self {
+            coart_morph: true,
+            mel_fmin: 40.0,
+            mel_fmax: 16_000.0,
+            sibilant_cutoff_hz: DEFAULT_SIBILANT_CUTOFF_HZ,
+        }
+    }
+}
+
+impl PhraseSpliceOptions {
+    /// Builds `PhraseSpliceOptions` with `coart_morph` toggled and default Mel bounds.
+    #[inline]
+    pub fn with_coart_morph(coart_morph: bool) -> Self {
+        Self {
+            coart_morph,
+            ..Self::default()
+        }
+    }
+}
+
 /// Builds continuous spliced Mel spectrogram `[n_mels, total_frames]` and F0 curve `[total_frames]`
 /// across the phrase timeline, with `PHRASE_PAD_FRAMES` context padding on both ends.
 ///
@@ -360,6 +421,24 @@ pub fn build_spliced_phrase_mel_and_f0(
     n_mels: usize,
     hop_size: usize,
     sample_rate: u32,
+) -> Option<SplicedPhraseExcitation> {
+    build_spliced_phrase_mel_and_f0_with_options(
+        layout,
+        n_mels,
+        hop_size,
+        sample_rate,
+        PhraseSpliceOptions::default(),
+    )
+}
+
+/// Builds continuous spliced Mel spectrogram `[n_mels, total_frames]` and F0 curve `[total_frames]`
+/// across the phrase timeline with explicit [`PhraseSpliceOptions`].
+pub fn build_spliced_phrase_mel_and_f0_with_options(
+    layout: &PhraseLayout,
+    n_mels: usize,
+    hop_size: usize,
+    sample_rate: u32,
+    options: PhraseSpliceOptions,
 ) -> Option<SplicedPhraseExcitation> {
     if n_mels == 0 || hop_size == 0 || sample_rate == 0 || layout.total_samples == 0 {
         return None;
@@ -423,10 +502,20 @@ pub fn build_spliced_phrase_mel_and_f0(
     let mut voiced_active = vec![false; active_frames];
 
     let mut note_lin_buf = vec![0.0_f32; n_mels];
+    let mut coart_log_acc = vec![0.0_f32; n_mels];
+    let mut coart_log_next = vec![0.0_f32; n_mels];
     let mut power_acc = vec![0.0_f64; n_mels];
+    let coart_cfg = CoartConfig {
+        n_mels,
+        mel_fmin: options.mel_fmin,
+        mel_fmax: options.mel_fmax,
+        sibilant_cutoff_hz: options.sibilant_cutoff_hz,
+        enabled: options.coart_morph,
+    };
 
     // Temporary collection per frame: (entry_idx, src_pos_mel, src_pos_pit, raw_weight)
     let mut frame_hits: Vec<(usize, f64, f64, f64)> = Vec::with_capacity(4);
+    let mut overlap_contributors: Vec<(usize, f64, f64)> = Vec::with_capacity(4);
 
     for f in 0..active_frames {
         let f_start_ms = f as f64 * thop_ms;
@@ -512,6 +601,7 @@ pub fn build_spliced_phrase_mel_and_f0(
         let mut sustain_weight_acc = 0.0_f64;
         let mut has_consonant_attack = false;
         let mut in_clean_anchor_core = false;
+        overlap_contributors.clear();
 
         for &(ei, src_pos_mel, src_pos_pit, w_raw) in &frame_hits {
             let w = match zero_prior_ei {
@@ -528,6 +618,9 @@ pub fn build_spliced_phrase_mel_and_f0(
                 continue;
             }
             active_contributors += 1;
+            if options.coart_morph {
+                overlap_contributors.push((ei, src_pos_mel, w));
+            }
             let entry = &entries[ei];
             let note_t_sec = src_pos_pit * thop_sec;
             // Protect voicebank fixed-consonant onset region (`t < anchor_start_sec - 10 ms`) from neural vowel smoothing!
@@ -562,6 +655,33 @@ pub fn build_spliced_phrase_mel_and_f0(
                 max_p = p_k;
             }
             hit_pitches.push((w, p_k));
+        }
+
+        if options.coart_morph && overlap_contributors.len() >= 2 {
+            let (ei0, pos0, mut w_sum) = overlap_contributors[0];
+            sample_log_mel_column(&entries[ei0].slice.mel_render, pos0, &mut coart_log_acc);
+            for &(ei_k, pos_k, w_k) in &overlap_contributors[1..] {
+                sample_log_mel_column(&entries[ei_k].slice.mel_render, pos_k, &mut coart_log_next);
+                let pair_total = (w_sum + w_k).max(1.0e-18);
+                let tau = (w_k / pair_total).clamp(0.0, 1.0);
+                morph_mel_power_into(
+                    &coart_log_acc,
+                    &coart_log_next,
+                    tau,
+                    &coart_cfg,
+                    &mut power_acc,
+                );
+                for (dst, &p) in coart_log_acc.iter_mut().zip(power_acc.iter()) {
+                    *dst = (0.5 * p.max(1.0e-60).ln()) as f32;
+                }
+                w_sum = pair_total;
+            }
+            // Scale by `w_sum` (typically `1.0` after partition-of-unity normalization).
+            if (w_sum - 1.0).abs() > 1.0e-12 {
+                for p in &mut power_acc {
+                    *p *= w_sum;
+                }
+            }
         }
 
         // Sharpen overlap F0 handover (`w^4`) whenever overlapping notes diverge by > 50 cents
@@ -1090,5 +1210,112 @@ mod tests {
         let mel_indices = vec![0usize, 2usize];
         assert_eq!(mel_island_head_tail(&layout, &mel_indices, 0), (true, true));
         assert_eq!(mel_island_head_tail(&layout, &mel_indices, 2), (true, true));
+    }
+
+    #[test]
+    fn cross_note_coart_morph_glides_formant_in_phrase_overlap_and_preserves_legacy_when_disabled()
+    {
+        let sr = 44_100u32;
+        let hop = 512usize;
+        let n_mels = 128usize;
+        let n_frames = 60usize;
+
+        let mut mel_a = Array2::<f32>::from_elem((n_mels, n_frames), -8.0_f32);
+        let mut mel_b = Array2::<f32>::from_elem((n_mels, n_frames), -8.0_f32);
+        for m in 0..85 {
+            let da = (m as f64 - 22.0) / 3.0;
+            let db = (m as f64 - 58.0) / 3.0;
+            let va = -8.0 + 7.5 * ((-0.5 * da * da).exp() as f32);
+            let vb = -8.0 + 7.5 * ((-0.5 * db * db).exp() as f32);
+            mel_a.row_mut(m).fill(va);
+            mel_b.row_mut(m).fill(vb);
+        }
+        // Distinct sibilant content above 4.5 kHz (bin >= 85)
+        mel_a.row_mut(96).fill(-1.0);
+        mel_b.row_mut(112).fill(-1.0);
+
+        let e1 = WavtoolEnvelope {
+            p2_ms: 10.0,
+            p3_ms: 80.0,
+            v1: 0.0,
+            v2: 100.0,
+            v3: 100.0,
+            v4: 0.0,
+            ovr_ms: 0.0,
+            ..WavtoolEnvelope::default()
+        };
+        let e2 = WavtoolEnvelope {
+            p2_ms: 80.0,
+            p3_ms: 10.0,
+            v1: 0.0,
+            v2: 100.0,
+            v3: 100.0,
+            v4: 0.0,
+            ovr_ms: 80.0,
+            ..WavtoolEnvelope::default()
+        };
+
+        let mut s1 = make_constant_slice(n_mels, n_frames, -8.0, 60.0, 300.0, e1);
+        s1.mel_render = Arc::new(mel_a);
+        let mut s2 = make_constant_slice(n_mels, n_frames, -8.0, 60.0, 300.0, e2);
+        s2.mel_render = Arc::new(mel_b);
+
+        let layout = layout_phrase_timeline(
+            &[
+                PhraseTimelineItem::MelNote(s1),
+                PhraseTimelineItem::MelNote(s2),
+            ],
+            sr,
+        );
+
+        let morphed = build_spliced_phrase_mel_and_f0_with_options(
+            &layout,
+            n_mels,
+            hop,
+            sr,
+            PhraseSpliceOptions::with_coart_morph(true),
+        )
+        .unwrap();
+        let legacy = build_spliced_phrase_mel_and_f0_with_options(
+            &layout,
+            n_mels,
+            hop,
+            sr,
+            PhraseSpliceOptions::with_coart_morph(false),
+        )
+        .unwrap();
+
+        // Overlap is [220ms, 300ms], midpoint 260ms -> frame index ~22
+        let mid_col = PHRASE_PAD_FRAMES + (((0.260 * sr as f64) / hop as f64).floor() as usize);
+
+        let morphed_peak = (0..85)
+            .max_by(|&a, &b| morphed.mel[[a, mid_col]].total_cmp(&morphed.mel[[b, mid_col]]))
+            .unwrap();
+        assert!(
+            morphed_peak.abs_diff(40) <= 2,
+            "expected overlap midpoint formant peak near bin 40, got {morphed_peak}"
+        );
+        assert!(
+            morphed.mel[[40, mid_col]] > legacy.mel[[40, mid_col]] + 4.0,
+            "coart morph should fill midpoint formant trajectory instead of bimodal dip"
+        );
+
+        // Sibilant bins (>= 85) match legacy constant-power crossfade identically
+        for m in 85..n_mels {
+            assert_abs_diff_eq!(
+                morphed.mel[[m, mid_col]],
+                legacy.mel[[m, mid_col]],
+                epsilon = 1e-6
+            );
+        }
+
+        // Non-overlap steady-state frames match legacy bit-for-bit
+        let steady_col = PHRASE_PAD_FRAMES + 5;
+        for m in 0..n_mels {
+            assert_eq!(
+                morphed.mel[[m, steady_col]].to_bits(),
+                legacy.mel[[m, steady_col]].to_bits()
+            );
+        }
     }
 }

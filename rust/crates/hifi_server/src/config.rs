@@ -96,6 +96,7 @@ pub struct ServerConfig {
     pub neural_sustain_coart: bool,
     pub neural_pitch_formant: bool,
     pub neural_style_adapter: bool,
+    pub coart_morph: bool,
     pub max_workers: MaxWorkersConfig,
     pub device: String,
     pub device_preference: DevicePreference,
@@ -135,6 +136,7 @@ impl Default for ServerConfig {
             neural_sustain_coart: true,
             neural_pitch_formant: true,
             neural_style_adapter: true,
+            coart_morph: true,
             max_workers: MaxWorkersConfig::Fixed(2),
             device: "auto".to_string(),
             device_preference: DevicePreference::Auto,
@@ -269,6 +271,9 @@ impl ServerConfig {
         }
         if let Some(v) = get_bool(flat, "neural_style_adapter") {
             self.neural_style_adapter = v;
+        }
+        if let Some(v) = get_bool(flat, "coart_morph") {
+            self.coart_morph = v;
         }
         if let Some(val) = flat.get("max_workers") {
             match val {
@@ -511,6 +516,7 @@ processing:
   wave_norm: false
   auto_vocal_fry: true
   peak_limit: 0.95
+  coart_morph: false
 performance:
   max_workers: auto
   device: "directml"
@@ -520,6 +526,8 @@ performance:
         cfg.apply_yaml_str(yaml).unwrap();
         assert_eq!(cfg.vocoder_path, "./custom/model.onnx");
         assert!(!cfg.wave_norm);
+        assert!(!cfg.coart_morph);
+        assert!(ServerConfig::default().coart_morph);
         assert_eq!(cfg.max_workers, MaxWorkersConfig::Auto);
         assert_eq!(cfg.device_preference, DevicePreference::DirectMl);
         assert_eq!(cfg.max_workers.resolve(true), 1);
