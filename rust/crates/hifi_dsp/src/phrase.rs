@@ -509,6 +509,7 @@ pub fn build_spliced_phrase_mel_and_f0_with_options(
     let mut note_lin_buf = vec![0.0_f32; n_mels];
     let mut coart_log_acc = vec![0.0_f32; n_mels];
     let mut coart_log_next = vec![0.0_f32; n_mels];
+    let mut coart_power_buf = vec![0.0_f64; n_mels];
     let mut power_acc = vec![0.0_f64; n_mels];
     let coart_cfg = CoartConfig {
         n_mels,
@@ -605,6 +606,7 @@ pub fn build_spliced_phrase_mel_and_f0_with_options(
         let mut active_contributors = 0usize;
         let mut sustain_weight_acc = 0.0_f64;
         let mut has_consonant_attack = false;
+        let mut coart_consonant_guard = 1.0_f64;
         let mut in_clean_anchor_core = false;
         overlap_contributors.clear();
 
@@ -631,6 +633,18 @@ pub fn build_spliced_phrase_mel_and_f0_with_options(
             // Protect voicebank fixed-consonant onset region (`t < anchor_start_sec - 10 ms`) from neural vowel smoothing!
             if w > 0.08 && note_t_sec + 0.010 < entry.slice.anchor_start_sec {
                 has_consonant_attack = true;
+            }
+            // Smoothly gate out 1D OT formant morphing across fixed consonant/nasal attacks
+            // (`[anchor_start_sec - 10 ms .. anchor_start_sec + 10 ms]`) while keeping pure
+            // vowel-to-vowel overlaps (`anchor_start_sec == new_start_sec`) at full strength.
+            if w > 0.02
+                && entry.slice.anchor_start_sec > entry.slice.new_start_sec + 1.0e-4
+                && note_t_sec < entry.slice.anchor_start_sec + 0.010
+            {
+                let t_fade =
+                    ((note_t_sec - (entry.slice.anchor_start_sec - 0.010)) / 0.020).clamp(0.0, 1.0);
+                let local_allow = t_fade * t_fade * (3.0 - 2.0 * t_fade);
+                coart_consonant_guard = coart_consonant_guard.min(local_allow);
             }
             if w > 0.85
                 && note_t_sec >= entry.slice.anchor_start_sec
@@ -662,7 +676,11 @@ pub fn build_spliced_phrase_mel_and_f0_with_options(
             hit_pitches.push((w, p_k));
         }
 
-        if options.coart_morph && overlap_contributors.len() >= 2 {
+        if options.coart_morph
+            && !has_consonant_attack
+            && coart_consonant_guard > 1.0e-6
+            && overlap_contributors.len() >= 2
+        {
             let (ei0, pos0, mut w_sum) = overlap_contributors[0];
             sample_log_mel_column(&entries[ei0].slice.mel_render, pos0, &mut coart_log_acc);
             for &(ei_k, pos_k, w_k) in &overlap_contributors[1..] {
@@ -674,17 +692,24 @@ pub fn build_spliced_phrase_mel_and_f0_with_options(
                     &coart_log_next,
                     tau,
                     &coart_cfg,
-                    &mut power_acc,
+                    &mut coart_power_buf,
                 );
-                for (dst, &p) in coart_log_acc.iter_mut().zip(power_acc.iter()) {
+                for (dst, &p) in coart_log_acc.iter_mut().zip(coart_power_buf.iter()) {
                     *dst = (0.5 * p.max(1.0e-60).ln()) as f32;
                 }
                 w_sum = pair_total;
             }
             // Scale by `w_sum` (typically `1.0` after partition-of-unity normalization).
             if (w_sum - 1.0).abs() > 1.0e-12 {
-                for p in &mut power_acc {
+                for p in &mut coart_power_buf {
                     *p *= w_sum;
+                }
+            }
+            if coart_consonant_guard >= 1.0 - 1.0e-6 {
+                power_acc.copy_from_slice(&coart_power_buf);
+            } else {
+                for (dst, &p_ot) in power_acc.iter_mut().zip(coart_power_buf.iter()) {
+                    *dst = (1.0 - coart_consonant_guard) * (*dst) + coart_consonant_guard * p_ot;
                 }
             }
         }
@@ -1341,6 +1366,45 @@ mod tests {
             assert_eq!(
                 morphed.mel[[m, steady_col]].to_bits(),
                 legacy.mel[[m, steady_col]].to_bits()
+            );
+        }
+
+        // Fixed consonant attack (`anchor_start_sec = 0.12s > 0.08s` overlap) must bypass OT warping
+        // and match standard constant-power crossfade identically inside the consonant onset.
+        let mut s2_cons = match &layout.items[1] {
+            PhraseTimelineItem::MelNote(s) => s.clone(),
+            _ => unreachable!(),
+        };
+        s2_cons.anchor_start_sec = 0.12;
+        s2_cons.anchor_end_sec = 0.25;
+        let cons_layout = layout_phrase_timeline(
+            &[
+                layout.items[0].clone(),
+                PhraseTimelineItem::MelNote(s2_cons),
+            ],
+            sr,
+        );
+        let morphed_cons = build_spliced_phrase_mel_and_f0_with_options(
+            &cons_layout,
+            n_mels,
+            hop,
+            sr,
+            PhraseSpliceOptions::with_coart_morph(true),
+        )
+        .unwrap();
+        let legacy_cons = build_spliced_phrase_mel_and_f0_with_options(
+            &cons_layout,
+            n_mels,
+            hop,
+            sr,
+            PhraseSpliceOptions::with_coart_morph(false),
+        )
+        .unwrap();
+        for m in 0..n_mels {
+            assert_eq!(
+                morphed_cons.mel[[m, mid_col]].to_bits(),
+                legacy_cons.mel[[m, mid_col]].to_bits(),
+                "consonant onset frame should match legacy crossfade bit-for-bit at bin {m}"
             );
         }
     }

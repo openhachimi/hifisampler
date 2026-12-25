@@ -30,6 +30,11 @@ pub const BLEND_FRAMES: usize = 12;
 /// Total clean context halo frames prepended and appended around each dirty span (`16 + 12 = 28`).
 pub const HALO_FRAMES: usize = RF_GUARD_FRAMES + BLEND_FRAMES;
 
+/// Extra dirty-span expansion margin (in frames) applied when comparing pre-neural frame hashes
+/// under `SustainCoart`, covering local convolutional receptive fields of `PitchFormant` /
+/// `StyleAdapter` / `SustainCoart` around edited notes.
+pub const NEURAL_RF_MARGIN_FRAMES: usize = 8;
+
 /// Maximum number of coalesced sub-phrase patch windows synthesized per incremental render.
 pub const MAX_PATCH_WINDOWS: usize = 2;
 
@@ -156,6 +161,54 @@ pub fn compute_frame_hashes(mel: ArrayView2<'_, f32>, f0: &[f32]) -> Vec<u64> {
     hashes
 }
 
+/// Computes deterministic 64-bit pre-neural frame hashes over `(mel, f0, style_ctrl, gender_ctrl,
+/// edit_mask, anchor_mask, neural_mode_bits)` before `SustainCoart` runs.
+///
+/// `MelosSustainCoartNet` derives its flow seed from the global phrase Mel mean (`mel_coarse.mean()`),
+/// which slightly perturbs every `edit_mask > 0` frame across the phrase when even a single note
+/// changes. Hashing pre-neural conditioned frames cleanly isolates the edited note(s) so incremental
+/// patch vocoding still hits on single-note edits instead of falling back to full-phrase vocoding.
+pub fn compute_pre_neural_frame_hashes(
+    mel: ArrayView2<'_, f32>,
+    f0: &[f32],
+    style_ctrl: ArrayView2<'_, f32>,
+    gender_ctrl: &[f32],
+    edit_mask: &[f32],
+    anchor_mask: &[f32],
+    neural_mode_bits: u8,
+) -> Vec<u64> {
+    let mut hashes = compute_frame_hashes(mel, f0);
+    let len = hashes.len();
+    if len == 0 {
+        return hashes;
+    }
+
+    let mode_salt = splitmix64(0xd1b5_4a32_d192_ed03_u64 ^ (neural_mode_bits as u64));
+    let (style_rows, style_cols) = style_ctrl.dim();
+    for (t, h) in hashes.iter_mut().enumerate() {
+        let mut acc = (*h) ^ mode_salt;
+        let g_bits = gender_ctrl.get(t).copied().map_or(0, canonical_f32_bits) as u64;
+        let e_bits = edit_mask.get(t).copied().map_or(0, canonical_f32_bits) as u64;
+        let a_bits = anchor_mask.get(t).copied().map_or(0, canonical_f32_bits) as u64;
+        acc = (acc.rotate_left(13) ^ (g_bits ^ 0x9e37_79b9_7f4a_7c15))
+            .wrapping_mul(0x517c_c1b7_2722_0a95);
+        acc = (acc.rotate_left(17) ^ (e_bits ^ 0xbf58_476d_1ce4_e5b9))
+            .wrapping_mul(0x94d0_49bb_1331_11eb);
+        acc = (acc.rotate_left(19) ^ (a_bits ^ 0x94d0_49bb_1331_11eb))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        if t < style_cols {
+            for r in 0..style_rows {
+                let s_bits = canonical_f32_bits(style_ctrl[[r, t]]) as u64;
+                let row_salt = ((r as u64) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                acc =
+                    (acc.rotate_left(11) ^ (s_bits ^ row_salt)).wrapping_mul(0x517c_c1b7_2722_0a95);
+            }
+        }
+        *h = splitmix64(acc);
+    }
+    hashes
+}
+
 fn build_windows_from_islands(
     raw_islands: &[(usize, usize)],
     total_frames: usize,
@@ -237,6 +290,17 @@ fn build_windows_from_islands(
 
 /// Plans exact cache reuse, `1..=2` coalesced sub-phrase patch windows, or full-phrase fallback.
 pub fn plan_incremental_patches(prev_hashes: &[u64], new_hashes: &[u64]) -> PatchPlan {
+    plan_incremental_patches_with_margin(prev_hashes, new_hashes, 0)
+}
+
+/// Plans incremental patch windows while optionally expanding each raw dirty island by
+/// `dirty_margin_frames` on both sides (used when hashing pre-neural conditioned frames so
+/// local neural convolutional receptive fields around edited notes are fully re-vocoded).
+pub fn plan_incremental_patches_with_margin(
+    prev_hashes: &[u64],
+    new_hashes: &[u64],
+    dirty_margin_frames: usize,
+) -> PatchPlan {
     let total_frames = new_hashes.len();
     if total_frames == 0 || prev_hashes.len() != total_frames {
         return PatchPlan::FullVocode;
@@ -251,7 +315,15 @@ pub fn plan_incremental_patches(prev_hashes: &[u64], new_hashes: &[u64]) -> Patc
             while t < total_frames && prev_hashes[t] != new_hashes[t] {
                 t += 1;
             }
-            raw_islands.push((start, t));
+            let exp_start = start.saturating_sub(dirty_margin_frames);
+            let exp_end = t.saturating_add(dirty_margin_frames).min(total_frames);
+            if let Some(last) = raw_islands.last_mut() {
+                if exp_start <= last.1 {
+                    last.1 = last.1.max(exp_end);
+                    continue;
+                }
+            }
+            raw_islands.push((exp_start, exp_end));
         } else {
             t += 1;
         }
@@ -1135,6 +1207,41 @@ pub fn synthesize_phrase_waveform_incremental<F>(
     hop_size: usize,
     sample_rate: u32,
     phrase_scale: f64,
+    run_vocoder: F,
+) -> Result<(Vec<f32>, PhraseVocodeOutcome), String>
+where
+    F: FnMut(ArrayView2<'_, f32>, &[f32]) -> Result<Vec<f32>, String>,
+{
+    synthesize_phrase_waveform_incremental_with_hashes(
+        cache,
+        output_path,
+        enabled,
+        mel,
+        f0,
+        None,
+        0,
+        hop_size,
+        sample_rate,
+        phrase_scale,
+        run_vocoder,
+    )
+}
+
+/// Variant of [`synthesize_phrase_waveform_incremental`] allowing callers to supply pre-neural
+/// frame key hashes and a local receptive-field dirty expansion margin (`dirty_margin_frames`)
+/// when a global-seed neural processor (`SustainCoart`) runs ahead of the vocoder.
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_phrase_waveform_incremental_with_hashes<F>(
+    cache: &PhraseWaveformPatchCache,
+    output_path: &Path,
+    enabled: bool,
+    mel: ArrayView2<'_, f32>,
+    f0: &[f32],
+    override_hashes: Option<Arc<Vec<u64>>>,
+    dirty_margin_frames: usize,
+    hop_size: usize,
+    sample_rate: u32,
+    phrase_scale: f64,
     mut run_vocoder: F,
 ) -> Result<(Vec<f32>, PhraseVocodeOutcome), String>
 where
@@ -1147,7 +1254,10 @@ where
     }
 
     let phrase_scale_bits = canonical_f64_bits(phrase_scale);
-    let new_hashes = Arc::new(compute_frame_hashes(mel, f0));
+    let new_hashes = match override_hashes {
+        Some(h) if h.len() == total_frames => h,
+        _ => Arc::new(compute_frame_hashes(mel, f0)),
+    };
 
     if let Some((prev_hashes, prev_wav)) = cache.lookup_candidate(
         output_path,
@@ -1158,7 +1268,7 @@ where
         phrase_scale_bits,
         &new_hashes,
     ) {
-        match plan_incremental_patches(&prev_hashes, &new_hashes) {
+        match plan_incremental_patches_with_margin(&prev_hashes, &new_hashes, dirty_margin_frames) {
             PatchPlan::ExactHit => {
                 // Keep exact path key hot in LRU even when matched via OpenUtau `cat-<hash>` lineage.
                 cache.store_entry(
@@ -2016,6 +2126,107 @@ mod tests {
         }
         for h in handles {
             h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn pre_neural_hashes_enable_incremental_patch_under_global_sustain_seed_drift() {
+        let hop_size = 512usize;
+        let sample_rate = 44_100u32;
+        let total_frames = 360usize;
+        let n_mels = 16usize;
+        let vocoder = SyntheticNsfConvVocoder::new(hop_size, sample_rate);
+        let cache = PhraseWaveformPatchCache::default();
+        let path = PathBuf::from("C:/Temp/sustain_seed_drift.wav");
+
+        let pre_mel_base = Array2::<f32>::from_elem((n_mels, total_frames), -1.5);
+        let mut f0_base = vec![261.63_f32; total_frames];
+        let style_ctrl = Array2::<f32>::zeros((5, total_frames));
+        let gender_ctrl = vec![0.0_f32; total_frames];
+        let edit_mask = vec![1.0_f32; total_frames];
+        let anchor_mask = vec![0.0_f32; total_frames];
+
+        // Emulate `SustainCoart` global `note_seed = mel_coarse.mean()` adding a tiny uniform drift
+        // across every `edit_mask > 0` frame whenever any note changes.
+        let run_sustain_sim = |mel: &Array2<f32>| -> Array2<f32> {
+            let mean = mel.mean().unwrap_or(0.0);
+            mel.mapv(|v| v + 0.03 * (mean * 17.0).sin())
+        };
+
+        let hashes_1 = Arc::new(compute_pre_neural_frame_hashes(
+            pre_mel_base.view(),
+            &f0_base,
+            style_ctrl.view(),
+            &gender_ctrl,
+            &edit_mask,
+            &anchor_mask,
+            0b010,
+        ));
+        let post_mel_1 = run_sustain_sim(&pre_mel_base);
+        let (_, out_1) = synthesize_phrase_waveform_incremental_with_hashes(
+            &cache,
+            &path,
+            true,
+            post_mel_1.view(),
+            &f0_base,
+            Some(hashes_1),
+            NEURAL_RF_MARGIN_FRAMES,
+            hop_size,
+            sample_rate,
+            1.0,
+            |m, f| vocoder.synthesize(m, f),
+        )
+        .unwrap();
+        assert_eq!(out_1, PhraseVocodeOutcome::FullVocode { total_frames });
+
+        // Edit a single note (frames 160..195): shifts global mean -> shifts ALL post-SustainCoart frames
+        let mut pre_mel_edit = pre_mel_base.clone();
+        for t in 160..195 {
+            f0_base[t] = 329.63;
+            pre_mel_edit[[4, t]] = -0.2;
+        }
+        let post_mel_2 = run_sustain_sim(&pre_mel_edit);
+        // Sanity check: post-neural Mel changed globally across untouched frame 20!
+        assert!((post_mel_2[[0, 20]] - post_mel_1[[0, 20]]).abs() > 1e-5);
+
+        let hashes_2 = Arc::new(compute_pre_neural_frame_hashes(
+            pre_mel_edit.view(),
+            &f0_base,
+            style_ctrl.view(),
+            &gender_ctrl,
+            &edit_mask,
+            &anchor_mask,
+            0b010,
+        ));
+        let (_, out_2) = synthesize_phrase_waveform_incremental_with_hashes(
+            &cache,
+            &path,
+            true,
+            post_mel_2.view(),
+            &f0_base,
+            Some(hashes_2),
+            NEURAL_RF_MARGIN_FRAMES,
+            hop_size,
+            sample_rate,
+            1.0,
+            |m, f| vocoder.synthesize(m, f),
+        )
+        .unwrap();
+        match out_2 {
+            PhraseVocodeOutcome::IncrementalPatch {
+                windows,
+                patched_frames,
+                total_frames: tf,
+            } => {
+                assert_eq!(tf, total_frames);
+                assert_eq!(windows, 1);
+                // 35 dirty + 2*8 neural RF margin + 2*28 halo = 107 frames (< 30% of 360)
+                assert!(
+                    patched_frames < total_frames / 2,
+                    "expected localized patch, got {patched_frames}/{total_frames}"
+                );
+            }
+            other => panic!("expected IncrementalPatch under SustainCoart drift, got {other:?}"),
         }
     }
 }

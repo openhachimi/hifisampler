@@ -753,7 +753,16 @@ fn warp_formant_band(
 
     let conf_a = spectral_voicing_confidence(pa, env_a, cutoff, voicing_core);
     let conf_b = spectral_voicing_confidence(pb, env_b, cutoff, voicing_core);
-    let gamma = (conf_a * conf_b).clamp(0.0, 1.0);
+    let sum_pa_low: f64 = pa[..cutoff].iter().copied().sum();
+    let sum_pb_low: f64 = pb[..cutoff].iter().copied().sum();
+    let max_low = sum_pa_low.max(sum_pb_low).max(1.0e-30);
+    let min_low = sum_pa_low.min(sum_pb_low).max(1.0e-30);
+    let level_ratio_db = 10.0 * (min_low / max_low).log10();
+    // Attenuate OT morphing when one frame is 4..14 dB quieter (e.g. nasal closure, consonant
+    // dip, or release fade overlapping a loud vowel), preventing a quiet flat spectrum from
+    // hijacking the loud vowel's formant probability distribution.
+    let level_match_gate = smoothstep_range(level_ratio_db, -14.0, -4.0);
+    let gamma = (conf_a * conf_b * level_match_gate).clamp(0.0, 1.0);
     if gamma <= 1.0e-6 {
         return;
     }
@@ -883,10 +892,26 @@ fn warp_formant_band(
         }
     }
 
-    // Convex blend in linear power domain by continuous voicing confidence `gamma in [0, 1]`
-    // strictly preserves `sum(out_power[..cutoff]) == target_low_power` for every `gamma`!
+    // Guard dominant `< 1.5 kHz` F0/F1 voicing energy against being hollowed out into mid-high
+    // bands when an incoming nasal/consonant frame has a flatter spectral centroid than an
+    // outgoing vowel.
+    let core_lin: f64 = out_power[..voicing_core].iter().copied().sum();
+    let core_ot: f64 = pow_ot[..voicing_core].iter().copied().sum();
+    let core_guard = if core_lin > 0.65 * target_low_power && core_ot < core_lin {
+        let core_drop_db = 10.0 * (core_ot.max(1.0e-30) / core_lin.max(1.0e-30)).log10();
+        smoothstep_range(core_drop_db, -3.0, -1.0)
+    } else {
+        1.0
+    };
+    let eff_gamma = (gamma * core_guard).clamp(0.0, 1.0);
+    if eff_gamma <= 1.0e-6 {
+        return;
+    }
+
+    // Convex blend in linear power domain by continuous confidence `eff_gamma in [0, 1]`
+    // strictly preserves `sum(out_power[..cutoff]) == target_low_power` for every `eff_gamma`!
     for (dst, &p_ot) in out_power[..cutoff].iter_mut().zip(pow_ot.iter()) {
-        *dst = (1.0 - gamma) * (*dst) + gamma * p_ot;
+        *dst = (1.0 - eff_gamma) * (*dst) + eff_gamma * p_ot;
     }
 }
 
@@ -1216,5 +1241,47 @@ mod tests {
         for m in 0..128 {
             assert_abs_diff_eq!(sibilant_blend[m], sibilant_legacy[m], epsilon = 1e-5);
         }
+    }
+
+    #[test]
+    fn loud_vowel_overlapping_quiet_flat_consonant_dip_preserves_low_voicing_core() {
+        let cfg = CoartConfig::default();
+        let legacy_cfg = CoartConfig {
+            enabled: false,
+            ..cfg
+        };
+        let voicing_core =
+            sibilant_cutoff_bin(128, cfg.mel_fmin, cfg.mel_fmax, VOICING_CORE_MAX_HZ);
+
+        // Loud outgoing vowel (strong F0/F1 peak around bin 14, ~400 Hz)
+        let loud_vowel = make_formant_frame(128, -7.5, 14.0, 3.0, 7.2);
+        // Quiet nasal/consonant dip (-16 dB quieter, flatter mid-high spectrum around bin 64)
+        let quiet_consonant = make_formant_frame(128, -8.5, 64.0, 10.0, 4.0);
+
+        let morphed = morph_log_mel_frame(&loud_vowel, &quiet_consonant, 0.5, &cfg);
+        let legacy = morph_log_mel_frame(&loud_vowel, &quiet_consonant, 0.5, &legacy_cfg);
+
+        let core_pow = |mel: &[f32]| -> f64 {
+            mel[..voicing_core]
+                .iter()
+                .map(|&v| (2.0 * (v as f64)).exp())
+                .sum()
+        };
+        let drop_db = 10.0 * (core_pow(&morphed) / core_pow(&legacy)).log10();
+        assert!(
+            drop_db > -1.0,
+            "quiet consonant dip must not hollow out loud vowel F0/F1 voicing core (drop={drop_db:.2} dB)"
+        );
+
+        // Equal-energy loud vowel overlapping bright unvoiced mid-band burst (2.5-4.0 kHz)
+        // must also protect dominant < 1.5 kHz voicing core from > 3 dB dropout.
+        let mid_burst = make_formant_frame(128, -7.5, 72.0, 6.0, 7.0);
+        let morphed_burst = morph_log_mel_frame(&loud_vowel, &mid_burst, 0.25, &cfg);
+        let legacy_burst = morph_log_mel_frame(&loud_vowel, &mid_burst, 0.25, &legacy_cfg);
+        let burst_drop_db = 10.0 * (core_pow(&morphed_burst) / core_pow(&legacy_burst)).log10();
+        assert!(
+            burst_drop_db > -2.5,
+            "mid-band burst must not carve out dominant vowel F0/F1 core (drop={burst_drop_db:.2} dB)"
+        );
     }
 }

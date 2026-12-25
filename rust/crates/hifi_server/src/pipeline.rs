@@ -540,6 +540,26 @@ impl RealResampleEngine {
         })
     }
 
+    /// Runs 3-way `MelosHnsepTransientNet` on a short consonant-head slice (`~0.25..0.45 s`)
+    /// for neutral notes that did not already trigger full-WAV HN-SEP separation, avoiding
+    /// running the separator over multi-second VCV recordings just to restore a short plosive onset.
+    fn extract_short_window_transient(&self, wave_slice: &[f32]) -> Option<SharedWave> {
+        if wave_slice.len() < 64 || !self.onnx.hnsep_is_three_way() {
+            return None;
+        }
+        let prepared = self.hnsep_stft.prepare_input_direct(wave_slice).ok()?;
+        let mask_out = self.onnx.run_hnsep_three_way_masks(&prepared.tensor).ok()?;
+        if mask_out.trans_gate_max < hifi_onnx::TRANSIENT_GATE_SKIP_THRESHOLD {
+            return None;
+        }
+        let mask_trans = mask_out.mask_trans.as_ref()?;
+        let tr_vec = self
+            .hnsep_stft
+            .reconstruct_from_mask(&prepared, mask_trans.view())
+            .ok()?;
+        Some(Arc::new(tr_vec))
+    }
+
     fn get_features(
         &self,
         job: &ResampleJob,
@@ -889,29 +909,69 @@ impl RealResampleEngine {
         };
 
         let transient_restore = if self.config.transient_restore && self.onnx.hnsep_is_three_way() {
-            let cached_t = self
-                .transient_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&job.in_file, false);
-            let trans_wave = match cached_t {
-                Some(opt) => opt,
-                None => match self.read_wave_cached(&job.in_file) {
-                    Ok(wave_buf) => self
-                        .separate_hnsep_cached(&job.in_file, &wave_buf.samples, false)
-                        .ok()
-                        .and_then(|res| res.transient),
-                    Err(_) => None,
-                },
-            };
-            trans_wave.map(|transient_wave| {
-                Arc::new(PreparedTransient {
-                    transient_wave,
-                    source_offset_sec: job.offset_ms / 1000.0,
-                    vel: (1.0 - job.velocity / 100.0).exp2(),
-                    new_con_sec: resampled.new_con,
-                })
-            })
+            let has_unvoiced_con_head = resampled.new_con > resampled.new_start + 1.0e-4
+                && resampled
+                    .t_mel
+                    .iter()
+                    .zip(f0_render.iter())
+                    .any(|(&t_m, &f0_v)| {
+                        t_m >= resampled.new_start - 0.025
+                            && t_m <= resampled.new_con + 0.025
+                            && f0_v.is_finite()
+                            && f0_v < hifi_dsp::DEFAULT_TRANSIENT_UNVOICED_F0_HZ
+                    });
+
+            if !has_unvoiced_con_head {
+                None
+            } else {
+                let vel = (1.0 - job.velocity / 100.0).exp2();
+                let src_offset_sec = job.offset_ms / 1000.0;
+                let cached_t = self
+                    .transient_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&job.in_file, false);
+                match cached_t {
+                    Some(opt) => opt.map(|transient_wave| {
+                        Arc::new(PreparedTransient {
+                            transient_wave,
+                            source_offset_sec: src_offset_sec,
+                            vel,
+                            new_con_sec: resampled.new_con,
+                        })
+                    }),
+                    None => match self.read_wave_cached(&job.in_file) {
+                        Ok(wave_buf) => {
+                            let sr_f = self.config.sample_rate.max(1) as f64;
+                            let con_src_dur = ((resampled.new_con - resampled.new_start).max(0.0)
+                                / vel.max(1.0e-4))
+                                + 0.020;
+                            let pad_sec = 0.080;
+                            let win_lo =
+                                ((src_offset_sec - pad_sec).max(0.0) * sr_f).floor() as usize;
+                            let win_hi = (((src_offset_sec + con_src_dur + pad_sec) * sr_f).ceil()
+                                as usize)
+                                .min(wave_buf.samples.len());
+                            if win_hi > win_lo + 64 {
+                                self.extract_short_window_transient(
+                                    &wave_buf.samples[win_lo..win_hi],
+                                )
+                                .map(|transient_wave| {
+                                    Arc::new(PreparedTransient {
+                                        transient_wave,
+                                        source_offset_sec: src_offset_sec - (win_lo as f64 / sr_f),
+                                        vel,
+                                        new_con_sec: resampled.new_con,
+                                    })
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                        Err(_) => None,
+                    },
+                }
+            }
         } else {
             None
         };

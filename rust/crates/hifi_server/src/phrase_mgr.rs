@@ -1,7 +1,10 @@
 //! Phrase-level continuous Mel+F0 synthesis manager, `MELOSNT2` note sidecar I/O,
 //! bounded L1 `NotePrepCache`, and session-isolated `PhraseSessionStore`.
 
-use crate::incremental_phrase::{synthesize_phrase_waveform_incremental, PhraseIncrementalContext};
+use crate::incremental_phrase::{
+    compute_pre_neural_frame_hashes, synthesize_phrase_waveform_incremental_with_hashes,
+    PhraseIncrementalContext, NEURAL_RF_MARGIN_FRAMES,
+};
 use hifi_core::audio::{read_wav_raw, read_wav_with_target_rate, write_wav, AudioBuffer};
 use hifi_core::cache::{rename_with_retry, stat_sig, StatSig};
 use hifi_core::wavtool::{
@@ -1344,6 +1347,33 @@ where
             let expected_cols = spliced.f0.len();
             let mut ran_sustain = false;
 
+            // When `SustainCoart` is enabled alongside incremental vocoding, compute pre-neural
+            // per-frame key hashes BEFORE `SustainCoart`'s global `mel_coarse.mean()` flow seed
+            // perturbs untouched frames across the phrase on single-note edits.
+            let incremental_pre_neural_hashes = match (&vocoder_driver, &neural_hooks.sustain_coart)
+            {
+                (PhraseVocoderDriver::Incremental { ctx, .. }, Some(_)) if ctx.enabled => {
+                    let neural_mode_bits = (neural_hooks.pitch_formant.is_some() as u8)
+                        | ((neural_hooks.sustain_coart.is_some() as u8) << 1)
+                        | ((neural_hooks.style_adapter.is_some() as u8) << 2);
+                    Some(Arc::new(compute_pre_neural_frame_hashes(
+                        spliced.mel.view(),
+                        &spliced.f0,
+                        spliced.style_ctrl.view(),
+                        &spliced.gender_ctrl,
+                        &spliced.edit_mask,
+                        &spliced.anchor_mask,
+                        neural_mode_bits,
+                    )))
+                }
+                _ => None,
+            };
+            let incremental_dirty_margin = if incremental_pre_neural_hashes.is_some() {
+                NEURAL_RF_MARGIN_FRAMES
+            } else {
+                0
+            };
+
             // 0. Run `PitchFormant` FIRST to align source harmonic comb onto `f0_target` and apply
             //    sibilant-safe nonlinear vocal-tract gender shifting (`g`) before sustain & style!
             if let Some(pf_fn) = neural_hooks.pitch_formant.as_mut() {
@@ -1453,12 +1483,14 @@ where
                     run_vocoder(&spliced.mel, &spliced.f0)?
                 }
                 PhraseVocoderDriver::Incremental { ctx, run } => {
-                    let (wav, outcome) = synthesize_phrase_waveform_incremental(
+                    let (wav, outcome) = synthesize_phrase_waveform_incremental_with_hashes(
                         ctx.cache,
                         ctx.output_path,
                         ctx.enabled,
                         spliced.mel.view(),
                         &spliced.f0,
+                        incremental_pre_neural_hashes,
+                        incremental_dirty_margin,
                         hop_size,
                         sample_rate,
                         spliced.phrase_scale,
