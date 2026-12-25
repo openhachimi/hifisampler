@@ -3,7 +3,7 @@
 
 use crate::incremental_phrase::{
     compute_pre_neural_frame_hashes, synthesize_phrase_waveform_incremental_with_hashes,
-    PhraseIncrementalContext, NEURAL_RF_MARGIN_FRAMES,
+    PhraseIncrementalContext, PhraseVocodeOutcome, NEURAL_RF_MARGIN_FRAMES,
 };
 use hifi_core::audio::{read_wav_raw, read_wav_with_target_rate, write_wav, AudioBuffer};
 use hifi_core::cache::{rename_with_retry, stat_sig, StatSig};
@@ -1269,7 +1269,7 @@ fn synthesize_phrase_steps_core<F>(
     peak_limit: f64,
     lufs_cfg: PhraseLufsConfig,
     mut neural_hooks: PhraseNeuralHooks<'_>,
-    vocoder_driver: PhraseVocoderDriver<'_, F>,
+    mut vocoder_driver: PhraseVocoderDriver<'_, F>,
 ) -> Result<PhraseRenderResult, String>
 where
     F: FnOnce(&Array2<f32>, &[f32]) -> Result<Vec<f32>, String>,
@@ -1374,130 +1374,162 @@ where
                 0
             };
 
-            // 0. Run `PitchFormant` FIRST to align source harmonic comb onto `f0_target` and apply
-            //    sibilant-safe nonlinear vocal-tract gender shifting (`g`) before sustain & style!
-            if let Some(pf_fn) = neural_hooks.pitch_formant.as_mut() {
-                match pf_fn(spliced.mel.view(), &spliced.f0, &spliced.gender_ctrl) {
-                    Ok(aligned)
-                        if aligned.dim() == (n_mels, expected_cols)
-                            && aligned.iter().all(|v| v.is_finite()) =>
-                    {
-                        spliced.mel = aligned;
-                    }
-                    Ok(aligned) => {
-                        tracing::warn!(
-                            "Phrase PitchFormant returned invalid shape {:?} (expected ({n_mels}, {expected_cols})) or non-finite; falling back to input Mel",
-                            aligned.dim()
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            "Phrase PitchFormant failed ({err}); falling back to input Mel"
-                        );
+            // Fast path: when the entire pre-neural phrase matches a cached render bit-for-bit
+            // and no neural `HG` subharmonic growl envelope is needed from `StyleAdapter`, reuse
+            // the cached raw vocoder waveform directly and skip all upstream neural ONNX sessions!
+            let needs_neural_growl = neural_hooks.style_adapter.is_some()
+                && spliced.style_ctrl.row(4).iter().any(|&v| v.abs() > 1e-4);
+            let pre_neural_exact_wav = match (&mut vocoder_driver, &incremental_pre_neural_hashes) {
+                (PhraseVocoderDriver::Incremental { ctx, .. }, Some(pre_hashes))
+                    if ctx.enabled && !needs_neural_growl =>
+                {
+                    ctx.cache
+                        .try_exact_hit(
+                            ctx.output_path,
+                            n_mels,
+                            expected_cols,
+                            hop_size,
+                            sample_rate,
+                            spliced.phrase_scale,
+                            pre_hashes,
+                        )
+                        .inspect(|_| {
+                            *ctx.outcome = Some(PhraseVocodeOutcome::ExactCacheHit {
+                                total_frames: expected_cols,
+                            });
+                        })
+                }
+                _ => None,
+            };
+
+            let wav_padded = if let Some(cached_wav) = pre_neural_exact_wav {
+                cached_wav
+            } else {
+                // 0. Run `PitchFormant` FIRST to align source harmonic comb onto `f0_target` and apply
+                //    sibilant-safe nonlinear vocal-tract gender shifting (`g`) before sustain & style!
+                if let Some(pf_fn) = neural_hooks.pitch_formant.as_mut() {
+                    match pf_fn(spliced.mel.view(), &spliced.f0, &spliced.gender_ctrl) {
+                        Ok(aligned)
+                            if aligned.dim() == (n_mels, expected_cols)
+                                && aligned.iter().all(|v| v.is_finite()) =>
+                        {
+                            spliced.mel = aligned;
+                        }
+                        Ok(aligned) => {
+                            tracing::warn!(
+                                "Phrase PitchFormant returned invalid shape {:?} (expected ({n_mels}, {expected_cols})) or non-finite; falling back to input Mel",
+                                aligned.dim()
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Phrase PitchFormant failed ({err}); falling back to input Mel"
+                            );
+                        }
                     }
                 }
-            }
 
-            // 1. Run `SustainCoart` SECOND on pitch/formant-aligned neutral Mel so 8-15s sustained tails and
-            //    cross-note coarticulation transitions never wash out `StyleAdapter`'s `Ht/Ho/Hr/HG`!
-            if let Some(refine_fn) = neural_hooks.sustain_coart.as_mut() {
-                if spliced.edit_mask.iter().any(|&m| m > 1e-4) {
-                    match refine_fn(
-                        spliced.mel.view(),
-                        &spliced.f0,
+                // 1. Run `SustainCoart` SECOND on pitch/formant-aligned neutral Mel so 8-15s sustained tails and
+                //    cross-note coarticulation transitions never wash out `StyleAdapter`'s `Ht/Ho/Hr/HG`!
+                if let Some(refine_fn) = neural_hooks.sustain_coart.as_mut() {
+                    if spliced.edit_mask.iter().any(|&m| m > 1e-4) {
+                        match refine_fn(
+                            spliced.mel.view(),
+                            &spliced.f0,
+                            &spliced.edit_mask,
+                            &spliced.anchor_mask,
+                        ) {
+                            Ok(refined)
+                                if refined.dim() == (n_mels, expected_cols)
+                                    && refined.iter().all(|v| v.is_finite()) =>
+                            {
+                                spliced.mel = refined;
+                                ran_sustain = true;
+                            }
+                            Ok(refined) => {
+                                tracing::warn!(
+                                    "Phrase SustainCoart returned invalid shape {:?} (expected ({n_mels}, {expected_cols})) or non-finite; falling back to coarse phrase Mel",
+                                    refined.dim()
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Phrase SustainCoart failed ({err}); falling back to coarse phrase Mel"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // 2. Run `StyleAdapter` SECOND so vocal tension/openness/ring/growl apply uniformly across
+                //    the entire sustained phrase and `growl_sub` aligns 1:1 with the final refined Mel!
+                let mut pending_growl_sub: Option<Array2<f32>> = None;
+                if let Some(adapt_fn) = neural_hooks.style_adapter.as_mut() {
+                    if spliced.style_ctrl.iter().any(|&v| v.abs() > 1e-4) {
+                        match adapt_fn(spliced.mel.view(), &spliced.f0, spliced.style_ctrl.view()) {
+                            Ok((mel_styled, growl_sub))
+                                if mel_styled.dim() == (n_mels, expected_cols)
+                                    && mel_styled.iter().all(|v| v.is_finite()) =>
+                            {
+                                spliced.mel = mel_styled;
+                                pending_growl_sub = Some(growl_sub);
+                            }
+                            Ok((mel_styled, _)) => {
+                                tracing::warn!(
+                                    "Phrase StyleAdapter returned invalid shape {:?} (expected ({n_mels}, {expected_cols})) or non-finite; falling back to unstyled phrase Mel",
+                                    mel_styled.dim()
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Phrase StyleAdapter failed ({err}); falling back to unstyled phrase Mel"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // 3. Inject deterministic, zero-mean (<1e-6 cents) physiological 1/f vocal-fold micro-wander
+                //    & coupled breath/glottal shimmer on sustained runs right before PC-NSF-HiFiGAN!
+                if ran_sustain {
+                    hifi_onnx::apply_physiological_sustain_vitality(
+                        &mut spliced.mel,
+                        &mut spliced.f0,
                         &spliced.edit_mask,
-                        &spliced.anchor_mask,
-                    ) {
-                        Ok(refined)
-                            if refined.dim() == (n_mels, expected_cols)
-                                && refined.iter().all(|v| v.is_finite()) =>
-                        {
-                            spliced.mel = refined;
-                            ran_sustain = true;
-                        }
-                        Ok(refined) => {
-                            tracing::warn!(
-                                "Phrase SustainCoart returned invalid shape {:?} (expected ({n_mels}, {expected_cols})) or non-finite; falling back to coarse phrase Mel",
-                                refined.dim()
-                            );
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                "Phrase SustainCoart failed ({err}); falling back to coarse phrase Mel"
-                            );
-                        }
+                    );
+                }
+
+                if let Some(growl_sub) = pending_growl_sub {
+                    let pad = PHRASE_PAD_FRAMES;
+                    let act = spliced.active_frames;
+                    if pad + act <= spliced.f0.len() && pad + act <= growl_sub.ncols() {
+                        let f0_act = spliced.f0[pad..pad + act].to_vec();
+                        let gr_act = growl_sub.slice(ndarray::s![.., pad..pad + act]).to_owned();
+                        neural_growl_active = Some((f0_act, gr_act));
                     }
                 }
-            }
 
-            // 2. Run `StyleAdapter` SECOND so vocal tension/openness/ring/growl apply uniformly across
-            //    the entire sustained phrase and `growl_sub` aligns 1:1 with the final refined Mel!
-            let mut pending_growl_sub: Option<Array2<f32>> = None;
-            if let Some(adapt_fn) = neural_hooks.style_adapter.as_mut() {
-                if spliced.style_ctrl.iter().any(|&v| v.abs() > 1e-4) {
-                    match adapt_fn(spliced.mel.view(), &spliced.f0, spliced.style_ctrl.view()) {
-                        Ok((mel_styled, growl_sub))
-                            if mel_styled.dim() == (n_mels, expected_cols)
-                                && mel_styled.iter().all(|v| v.is_finite()) =>
-                        {
-                            spliced.mel = mel_styled;
-                            pending_growl_sub = Some(growl_sub);
-                        }
-                        Ok((mel_styled, _)) => {
-                            tracing::warn!(
-                                "Phrase StyleAdapter returned invalid shape {:?} (expected ({n_mels}, {expected_cols})) or non-finite; falling back to unstyled phrase Mel",
-                                mel_styled.dim()
-                            );
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                "Phrase StyleAdapter failed ({err}); falling back to unstyled phrase Mel"
-                            );
-                        }
+                match vocoder_driver {
+                    PhraseVocoderDriver::FullOnce(run_vocoder) => {
+                        run_vocoder(&spliced.mel, &spliced.f0)?
                     }
-                }
-            }
-
-            // 3. Inject deterministic, zero-mean (<1e-6 cents) physiological 1/f vocal-fold micro-wander
-            //    & coupled breath/glottal shimmer on sustained runs right before PC-NSF-HiFiGAN!
-            if ran_sustain {
-                hifi_onnx::apply_physiological_sustain_vitality(
-                    &mut spliced.mel,
-                    &mut spliced.f0,
-                    &spliced.edit_mask,
-                );
-            }
-
-            if let Some(growl_sub) = pending_growl_sub {
-                let pad = PHRASE_PAD_FRAMES;
-                let act = spliced.active_frames;
-                if pad + act <= spliced.f0.len() && pad + act <= growl_sub.ncols() {
-                    let f0_act = spliced.f0[pad..pad + act].to_vec();
-                    let gr_act = growl_sub.slice(ndarray::s![.., pad..pad + act]).to_owned();
-                    neural_growl_active = Some((f0_act, gr_act));
-                }
-            }
-
-            let wav_padded = match vocoder_driver {
-                PhraseVocoderDriver::FullOnce(run_vocoder) => {
-                    run_vocoder(&spliced.mel, &spliced.f0)?
-                }
-                PhraseVocoderDriver::Incremental { ctx, run } => {
-                    let (wav, outcome) = synthesize_phrase_waveform_incremental_with_hashes(
-                        ctx.cache,
-                        ctx.output_path,
-                        ctx.enabled,
-                        spliced.mel.view(),
-                        &spliced.f0,
-                        incremental_pre_neural_hashes,
-                        incremental_dirty_margin,
-                        hop_size,
-                        sample_rate,
-                        spliced.phrase_scale,
-                        run,
-                    )?;
-                    *ctx.outcome = Some(outcome);
-                    wav
+                    PhraseVocoderDriver::Incremental { ctx, run } => {
+                        let (wav, outcome) = synthesize_phrase_waveform_incremental_with_hashes(
+                            ctx.cache,
+                            ctx.output_path,
+                            ctx.enabled,
+                            spliced.mel.view(),
+                            &spliced.f0,
+                            incremental_pre_neural_hashes,
+                            incremental_dirty_margin,
+                            hop_size,
+                            sample_rate,
+                            spliced.phrase_scale,
+                            run,
+                        )?;
+                        *ctx.outcome = Some(outcome);
+                        wav
+                    }
                 }
             };
             let mut buf = vec![0.0_f32; total_samples];

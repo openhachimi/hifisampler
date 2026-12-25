@@ -422,8 +422,7 @@ def assert_clean_archive(archive_path: Path, meta: dict[str, object], expect_mod
         "melos/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/NOTICE.zh-CN.txt",
         "melos/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/STATEMENTS.txt",
         "melos/hnsep/LICENSE",
-        "melos/hnsep/vr/model.onnx",
-        "melos/hnsep/vr/config.yaml",
+        "melos/neural/melos-hnsep.onnx",
         "melos/neural/melos-sustain-coart.onnx",
         "melos/neural/melos-pitch-formant.onnx",
         "melos/neural/melos-style-adapter.onnx",
@@ -478,7 +477,6 @@ def build_archives(
         print(f"[build] Writing {aio_path} ...")
         ort_capi = ort_root / "capi"
         vocoder_dir = models_root / "pc_nsf_hifigan_44.1k_hop512_128bin_2025.02"
-        hnsep_vr_dir = models_root / "hnsep" / "vr"
         prefix = "melos"
         with ArchiveWriter(aio_path, ext) as writer:
             populate_common_binaries(writer, repo_root, version_num, meta, stage_bin_dir)
@@ -506,10 +504,8 @@ def build_archives(
             for name in ("model.onnx", "config.json", "NOTICE.txt", "NOTICE.zh-CN.txt", "STATEMENTS.txt"):
                 writer.add_file(vocoder_dir / name, f"{voc_arc}/{name}")
 
-            writer.add_file(hnsep_vr_dir / "model.onnx", f"{prefix}/hnsep/vr/model.onnx")
-            writer.add_file(hnsep_vr_dir / "config.yaml", f"{prefix}/hnsep/vr/config.yaml")
-
             for neural_name in (
+                "melos-hnsep.onnx",
                 "melos-sustain-coart.onnx",
                 "melos-pitch-formant.onnx",
                 "melos-style-adapter.onnx",
@@ -1018,7 +1014,7 @@ def write_platform_summary_json(out_dir: Path, pkg_platform: str, assets: list[t
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Package Melos release archives and run isolated smoke tests.")
-    parser.add_argument("--version", default="v0.4.0", help="Release tag version (default: v0.4.0)")
+    parser.add_argument("--version", default="v0.6.0", help="Release tag version (default: v0.6.0)")
     parser.add_argument(
         "--platform",
         default=None,

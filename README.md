@@ -12,25 +12,30 @@ A pure-Rust neural UTAU / OpenUtau singing synthesis engine (`melos` branch) bui
 
 Traditional UTAU / OpenUtau resamplers render every note one by one and then overlap-fade isolated `.wav` files. That makes phrase rendering slow and often leaves seam dips, phase hollowing, or a robotic "looped/organ-like" sound on long holds.
 
-**Melos** rebuilds the full engine in native Rust and introduces three practical AI acoustic upgrades in **`v0.4.0`** — working right inside the **native OpenUtau client (`CLASSIC` renderer) and classic UTAU**:
+**Melos** rebuilds the full engine in native Rust and ships four compact self-trained neural models plus phrase-level acoustic upgrades in **`v0.6.0`** — working right inside the **native OpenUtau client (`CLASSIC` renderer) and classic UTAU**:
 
 | Singing Experience | Traditional Single-Note Engines | Melos (`melos` + `melos-wavtool`) |
 | :--- | :--- | :--- |
-| **Note Transitions (Legato / VCV)** | Per-note renders faded together; prone to seam dips | **Full-phrase continuous synthesis** for smooth, connected phrasing |
+| **Note Transitions (Legato / VCV)** | Per-note renders faded together; prone to seam dips | **Full-phrase continuous synthesis** + vowel formant morphing (`coart_morph`) |
 | **Long Holds (8–15s Sustains)** | Audible loop pumping or flat synthetic buzz | **Natural breath evolution** and steady volume on sustained notes |
-| **Wide Pitch Shifts & `g` (Gender)** | High notes sound thin/chipmunky; low `g` slurs `s/sh` | **Fuller high notes & clear `s/sh` consonants** when shifting `g` |
-| **Vocal Style & Growl** | High tension clips easily; soft falsetto drops in volume | **More human-like tone shaping & growl** with balanced loudness |
-| **Render Speed & Fallback** | 20 notes = 20 separate GPU runs | **1 run per phrase (~1.5x–2.3x faster)** with seamless single-note fallback |
+| **Breathiness & Plosives (`Hb`/`Hv`)** | Slow 59 MB separator; vocoder smears `p/t/k` bursts | **Apache-2.0 3-way `melos-hnsep.onnx`** (`2.2x–4.7x` faster) + plosive transient restoration |
+| **Wide Pitch Shifts & `g` (Gender)** | High notes sound thin/chipmunky; low `g` slurs `s/sh` | **Fuller high notes, intra-voicebank register anchoring & clear `s/sh`** |
+| **Vocal Style, Growl & Dynamics** | Per-note flat flags; high tension clips easily | **Natural `Ht`/`Ho`/`Hr`/`HG` shaping + `Hd` dynamic expression** & smooth slur interpolation |
+| **Render & Re-edit Speed** | Every 1-note edit re-runs the whole phrase | **1 run per phrase + incremental patch vocoding** (re-vocodes only edited notes) |
 
 ### Key Highlights (In Plain Terms)
 
-1. **What Does Melos `v0.4.0` Do Under the Hood? (Custom-Trained Models Instead of Rigid Math Tricks)**:
-   Classic resamplers rely on fixed mathematical rules for time-stretching, pitch-shifting, and EQ, which quickly expose a synthetic or robotic sound on extreme edits. Starting in `v0.4.0`, Melos runs **three compact, self-trained neural networks** (trained by us on real singing recordings and bundled under Apache-2.0) right before the vocoder:
-   - **Natural Long Notes Instead of Mechanical Loops**: Predicts realistic subtle breath evolution and vocal life during 8–15s holds with rock-steady volume, eliminating loop pumping and organ-like buzz.
-   - **Cleaner High Pitches & Clear Consonants with `g`**: Re-shapes pitched harmonics and vocal-tract formants naturally while protecting crisp consonants (`s/sh/ch/t/f`) from getting slurred. Normal notes skip this automatically at zero cost.
-   - **More Expressive Singing Styles & Growl**: Shapes `Ht` (tension), `Ho` (openness), `Hr` (bright ring), and `HG` (growl) the way real singers shift resonance and effort, with balanced loudness to prevent clipping or sudden drops.
-   - All three models work out of the box and can be toggled individually in `melos-server.yaml`.
-2. **Fast Native Engine & Zero Conflict with `hifisampler` ([`rust/`](rust/))**:
+1. **Four Compact Self-Trained Neural Models (Apache-2.0)**:
+   Starting from `v0.4.0` and expanded in **`v0.6.0`**, Melos bundles **four lightweight ONNX models** trained on real singing recordings under Apache-2.0:
+   - **`melos-hnsep.onnx` (New in `v0.6.0`, 9.96 MB)**: Replaces the legacy 59 MB `hnsep/vr/model.onnx` with a 3-way harmonic / breath / plosive-transient separator (`2.2x–4.7x` faster on DirectML and CPU), cutting AIO package size by ~50 MB while restoring crisp unvoiced stop-consonant (`p/t/k`) bursts smeared by Mel vocoding (`processing.transient_restore`). Legacy `hnsep/vr/model.onnx` remains supported as an optional fallback.
+   - **`melos-sustain-coart.onnx`**: Predicts realistic subtle breath evolution and vocal life during 8–15s holds with steady volume, eliminating loop pumping and organ-like buzz.
+   - **`melos-pitch-formant.onnx`**: Re-shapes pitched harmonics and vocal-tract formants naturally while protecting crisp consonants (`s/sh/ch/t/f`) when shifting `g`.
+   - **`melos-style-adapter.onnx`**: Shapes `Ht` (tension), `Ho` (openness), `Hr` (bright ring), and `HG` (growl) with balanced loudness, now driven at frame rate by **`Hd` dynamic expression coupling** and monotonic PCHIP slur smoothing.
+2. **Phrase-Level Acoustic & Speed Upgrades in `v0.6.0`**:
+   - **Vowel Formant Coarticulation (`processing.coart_morph`)**: Uses 1D Optimal-Transport formant warping across vowel overlaps (while protecting consonant attacks, sibilants `> 4.5 kHz`, and low-frequency voicing cores).
+   - **Intra-Voicebank Self-Anchoring (`processing.intra_vb_anchor`)**: Lazily inspects sibling pitch recordings inside multi-pitch voicebanks (read-only) to anchor spectral tilt across wide pitch jumps.
+   - **Sub-Phrase Incremental Vocoding (`processing.incremental_vocoder`)**: Caches phrase waveforms and hashes per frame so editing 1–2 notes only re-vocodes the edited span with phase-locked stitching, and unchanged re-renders return directly from cache.
+3. **Fast Native Engine & Zero Conflict with `hifisampler` ([`rust/`](rust/))**:
    - No Python or PyTorch installation required. Hardware acceleration works out of the box (DirectML for AMD / Intel / NVIDIA GPUs on Windows, CoreML on macOS, CUDA / CPU on Linux).
    - Every binary, config, cache, and port uses isolated `melos` naming so it sits safely beside `hifisampler`.
 3. **`melos-wavtool` Also Works Standalone with Any Resampler**:
@@ -46,11 +51,11 @@ Traditional UTAU / OpenUtau resamplers render every note one by one and then ove
 
 No Rust toolchain, Python installation, or manual dependency/model setup required:
 
-1. Download the Melos All-in-One archive for your platform from [Releases](https://github.com/openhachimi/hifisampler/releases) (under `v0.4.0-melos`):
-   - **Windows x64**: `melos-v0.4.0-win64-dml.zip` (DirectML GPU + CPU ONNX Runtime for AMD / Intel / NVIDIA GPUs + pre-packaged ONNX models)
-   - **macOS Apple Silicon (M-series)**: `melos-v0.4.0-macos-arm64-coreml.tar.gz` (arm64 CoreML / CPU ONNX Runtime + ONNX models)
-   - **macOS Intel**: `melos-v0.4.0-macos-x64-coreml.tar.gz` (x86_64 CoreML / CPU ONNX Runtime + ONNX models)
-   - **Linux x64 / ARM64**: `melos-v0.4.0-linux-x64-aio.tar.gz` / `melos-v0.4.0-linux-arm64-aio.tar.gz` (CPU ONNX Runtime + ONNX models; pure Apache-2.0 `*-bins-only.*` archives without weights/runtime libraries are also provided per platform)
+1. Download the Melos All-in-One archive for your platform from [Releases](https://github.com/openhachimi/hifisampler/releases) (under `v0.6.0-melos`):
+   - **Windows x64**: `melos-v0.6.0-win64-dml.zip` (DirectML GPU + CPU ONNX Runtime for AMD / Intel / NVIDIA GPUs + pre-packaged ONNX models)
+   - **macOS Apple Silicon (M-series)**: `melos-v0.6.0-macos-arm64-coreml.tar.gz` (arm64 CoreML / CPU ONNX Runtime + ONNX models)
+   - **macOS Intel**: `melos-v0.6.0-macos-x64-coreml.tar.gz` (x86_64 CoreML / CPU ONNX Runtime + ONNX models)
+   - **Linux x64 / ARM64**: `melos-v0.6.0-linux-x64-aio.tar.gz` / `melos-v0.6.0-linux-arm64-aio.tar.gz` (CPU ONNX Runtime + ONNX models; pure Apache-2.0 `*-bins-only.*` archives without weights/runtime libraries are also provided per platform)
    - **Versioning Convention**: To clearly distinguish releases in the shared repository, **Melos (`melos` branch) starts at `0.2.0` and uses even minor versions (`0.2.0`, `0.4.0`, `0.6.0`, ...)**, whereas **hifisampler (`main` branch) uses odd minor versions (`0.1.0`, `0.3.0`, `0.5.0`, ...)**. Melos also defaults to isolated port `8574` and beacon `~/.melos/server.json`, allowing safe side-by-side coexistence.
 2. **Initialize registration once on first use**:
    - **Windows**: Double-click `melos-start.bat` once (creates `melos-server.yaml`, registers `~/.melos/server.json`, and warms up `melos-server.exe`).
@@ -106,8 +111,8 @@ No Rust toolchain, Python installation, or manual dependency/model setup require
    - `hifi_bench` (`/ .exe`): Latency, throughput, audio equivalence, and phrase continuity benchmark suite
 2. Place the ONNX Runtime shared library (`onnxruntime.dll` with DirectML support on Windows, or configure `ORT_DYLIB_PATH`) and model weights in the engine root folder:
    - Vocoder: `pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx` (upstream: [openvpi/vocoders Releases](https://github.com/openvpi/vocoders/releases))
-   - Harmonic-Noise Separator (optional; required for `Hb` / `Hv` or mechanical `Ht` / `Ho` / `Hr` fallback): `hnsep/vr/model.onnx` (upstream weights: [yxlllc/vocal-remover `hnsep_240512`](https://github.com/yxlllc/vocal-remover/releases/tag/hnsep_240512), exportable via `hnsep/convert_hnsep_to_onnx.py`; setting `hnsep_model_path: ""` in `melos-server.yaml` runs the server without HN-SEP)
-   - Melos `v0.4.0` Neural Models (optional; extract `neural/` from any AIO release archive or train/export with `melos_neural/`; degrades cleanly to analytical/mechanical DSP when omitted):
+   - Melos Apache-2.0 Neural Models (extract `neural/` from any `v0.6.0` AIO release archive or train/export with `melos_neural/`; degrades cleanly when omitted):
+     - `neural/melos-hnsep.onnx` (3-way harmonic / breath / plosive-transient separator; legacy `hnsep/vr/model.onnx` is still supported as an automatic fallback, or set `hnsep_model_path: ""` to disable)
      - `neural/melos-sustain-coart.onnx`
      - `neural/melos-pitch-formant.onnx`
      - `neural/melos-style-adapter.onnx`
@@ -124,7 +129,7 @@ No Rust toolchain, Python installation, or manual dependency/model setup require
 | :--- | :--- | :--- |
 | `performance.device` | `"auto"` | Hardware device preference: `"auto"` (uses GPU acceleration automatically when available, falling back to CPU), `"dml"`, `"cuda"`, `"coreml"`, or `"cpu"` |
 | `performance.hnsep_device` | `"auto"` | Optional override for breath/voice separator (`"auto"` follows `device`; set `"cpu"` on older integrated GPUs) |
-| `performance.neural_device` | `"auto"` | Optional device override for the three `v0.4.0` AI enhancement models (`"auto"` follows `device`; set `"cpu"` if GPU memory is tight) |
+| `performance.neural_device` | `"auto"` | Optional device override for Melos neural Mel models (`"auto"` follows `device`; set `"cpu"` if GPU memory is tight) |
 | `performance.max_workers` | `2` | Parallel worker threads (`2`–`4` recommended) |
 | `performance.idle_timeout` | `0` | Auto-shutdown timer in seconds (`0` = stay running; auto-started servers default to `600`s idle timeout) |
 | `processing.wave_norm` | `true` | Balances note loudness automatically when using the `P` flag |
@@ -133,6 +138,10 @@ No Rust toolchain, Python installation, or manual dependency/model setup require
 | `processing.neural_sustain_coart` | `true` | Enables AI natural breathing sustain & smooth transitions |
 | `processing.neural_pitch_formant` | `true` | Enables AI wide pitch-shift cleanup & consonant-safe `g` voice shaping |
 | `processing.neural_style_adapter` | `true` | Enables AI vocal style (`Ht` / `Ho` / `Hr`) & growl (`HG`) shaping |
+| `processing.coart_morph` | `true` | Enables 1D Optimal-Transport vowel formant morphing across note overlaps (consonant/sibilant/voicing-core protected) |
+| `processing.intra_vb_anchor` | `true` | Read-only cross-pitch spectral tilt anchoring across sibling pitch samples in multi-pitch voicebanks |
+| `processing.incremental_vocoder` | `true` | Reuses cached phrase audio and re-vocodes only edited note spans on re-render |
+| `processing.transient_restore` | `true` | Restores unvoiced plosive consonant bursts (`p/t/k`) using 3-way `melos-hnsep.onnx` |
 | `processing.peak_limit` | `1.0` | Maximum output waveform peak ceiling (`0.0`–`1.0`) |
 
 ### Telemetry & Health Endpoints
@@ -184,8 +193,8 @@ _Note: `B` and `V` were named `Hb` and `Hv` to avoid collisions with standard UT
 > While Melos's own source code and standalone binaries (without bundled weights) are open-source under Apache-2.0, **any All-in-One archive bundling pretrained model weights is strictly restricted to non-commercial use only**. Selling, charging redistribution fees, or bundling the AIO package into commercial software or services is prohibited, and redistributors must comply with all component licenses below:
 
 1. **Melos Engine Source Code, Binaries & Self-Trained Neural Weights — [Apache License 2.0](LICENSE)**
-   - All original source code under this repository (including the `rust/` workspace and `melos_neural/` training/export scripts) and Melos's own pretrained neural ONNX models (`neural/melos-sustain-coart.onnx`, `neural/melos-pitch-formant.onnx`, `neural/melos-style-adapter.onnx`) are licensed under Apache-2.0.
-   - Network definition and ONNX export helper scripts under `hnsep/` (`nets.py`, `layers.py`, `convert_hnsep_to_onnx.py`) originate from [`tsurumeso/vocal-remover`](https://github.com/tsurumeso/vocal-remover) and [`yxlllc/vocal-remover`](https://github.com/yxlllc/vocal-remover) under the **[MIT License](hnsep/LICENSE)** (`Copyright (c) 2019 tsurumeso`).
+   - All original source code under this repository (including the `rust/` workspace and `melos_neural/` training/export scripts) and all four Melos pretrained neural ONNX models (`neural/melos-hnsep.onnx`, `neural/melos-sustain-coart.onnx`, `neural/melos-pitch-formant.onnx`, `neural/melos-style-adapter.onnx`) are licensed under Apache-2.0.
+   - Optional legacy HN-SEP conversion scripts under `hnsep/` (`nets.py`, `layers.py`, `convert_hnsep_to_onnx.py`) originate from [`tsurumeso/vocal-remover`](https://github.com/tsurumeso/vocal-remover) and [`yxlllc/vocal-remover`](https://github.com/yxlllc/vocal-remover) under the **[MIT License](hnsep/LICENSE)** (`Copyright (c) 2019 tsurumeso`). Starting in `v0.6.0`, Melos AIO packages bundle Apache-2.0 `neural/melos-hnsep.onnx` instead of legacy `hnsep/vr/model.onnx`.
 2. **`pc-nsf-hifigan` Vocoder Weights — [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)**
    - Provided by the [OpenVPI Team](https://github.com/openvpi/vocoders) (DiffSinger Community Vocoder Project; AIO bundles the original official OpenVPI ONNX weights).
    - Any redistribution containing these weights **must**:
@@ -193,9 +202,8 @@ _Note: `B` and `V` were named `Hb` and `Hv` to avoid collisions with standard UT
      2. Include a copy of or link to the CC BY-NC-SA 4.0 license and share derivatives under the same terms (`ShareAlike`);
      3. Preserve `pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/NOTICE.txt`, `NOTICE.zh-CN.txt`, and `STATEMENTS.txt` intact with the complete voice-contributor and dataset acknowledgement list;
      4. Document any modifications if weights are ever altered (the AIO ships the original OpenVPI weights with no parameter changes).
-3. **`hnsep` Separation Weights — Copyright [`yxlllc`](https://github.com/yxlllc) (No Explicit Weight License; Non-Commercial Bundle Only)**
-   - Originate from [`yxlllc/vocal-remover` Release `hnsep_240512`](https://github.com/yxlllc/vocal-remover/releases/tag/hnsep_240512) (`hnsep/vr/model.onnx` is a direct graph export of `vr/model.pt` via `convert_hnsep_to_onnx.py` without altering trained parameters).
-   - Note: While the upstream code repository is MIT-licensed, the `hnsep_240512.zip` archive does not carry an explicit separate license covering pretrained weights or training datasets. For strict redistribution or commercial-compliance builds, do **not** bundle `hnsep` weights — set `hnsep_model_path: ""` in `melos-server.yaml` to run cleanly under pure Apache-2.0 / CC terms without HN-SEP, or have end users fetch the weights directly from upstream.
+3. **Optional Legacy `hnsep` Weights (No Longer Bundled in `v0.6.0+` AIO)**
+   - Users who manually supply legacy `hnsep/vr/model.onnx` from [`yxlllc/vocal-remover` Release `hnsep_240512`](https://github.com/yxlllc/vocal-remover/releases/tag/hnsep_240512) remain responsible for complying with upstream non-commercial/redistribution constraints.
 
 ---
 

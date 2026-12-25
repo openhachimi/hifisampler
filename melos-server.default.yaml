@@ -1,6 +1,6 @@
 # Melos Default Server Configuration
 # Copy melos-server.default.yaml -> melos-server.yaml to customize settings (upgrade-safe).
-version: 0.4.0
+version: 0.6.0
 
 model:
   vocoder_path: "./pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx"

@@ -12,25 +12,30 @@
 
 传统 UTAU / OpenUtau 重采样器只能**一个音符接一个音符分开合成，再由拼接器在波形上强行淡入淡出**，不仅速度慢，字与字交界处也容易发虚、发凹或出现“双影声”。
 
-**Melos** 用纯 Rust 重写了整套引擎，并从 **`v0.4.0`** 起加入三项针对唱歌痛点的 AI 声学增强，直接在**原生 OpenUtau 客户端（`CLASSIC` 渲染器）与传统 UTAU** 上即可体验：
+**Melos** 用纯 Rust 重写了整套引擎，并在 **`v0.6.0`** 内置四项自训练轻量神经模型与多项整句声学/速度优化，直接在**原生 OpenUtau 客户端（`CLASSIC` 渲染器）与传统 UTAU** 上即可使用：
 
 | 使用体验 | 传统单音引擎 | Melos（`melos` + `melos-wavtool`） |
 | :--- | :--- | :--- |
-| **连音过渡（VCV/CVVC）** | 单音各自生成再硬拼，交界容易音量凹陷 | **整句连续合成**，过渡顺滑自然 |
+| **连音过渡（VCV/CVVC）** | 单音各自生成再硬拼，交界容易音量凹陷 | **整句连续合成** + 元音共振峰平滑过渡（`coart_morph`） |
 | **长音表现（8–15 秒拖音）** | 机械循环有“抽吸感”，或平直像电子风琴 | **AI 自动补全自然呼吸感**，音量平稳不发死 |
-| **大跨度升调与 `g`（性别）** | 升调尖刺像花栗鼠，`g` 调低容易大舌头糊音 | **高音更圆润、改声线不糊齿音**（`s/sh` 依旧清晰） |
-| **唱法与怒音表情** | 高张力容易爆音、弱声容易音量塌陷 | **音色变化更像真人发声**，怒音更有咬字感且音量稳 |
-| **渲染速度与兼容性** | 一句 20 个音要跑 20 次推理 | **整句一次跑完**（快约 1.5–2.3 倍），且兼容回切传统拼接器 |
+| **气声分离与清塞音（`Hb`/`Hv`）** | 59 MB 旧分离模型偏慢；声码器易糊 `p/t/k` 爆发音 | **自研 Apache-2.0 三路 `melos-hnsep.onnx`**（快 2.2~4.7 倍）+ 辅音瞬态还原 |
+| **大跨度升调与 `g`（性别）** | 升调尖刺像花栗鼠，`g` 调低容易糊齿音 | **高音更圆润、多音高声库自锚定、改声线不糊齿音** |
+| **唱法、怒音与动态起伏** | 逐音固定参数；高张力容易爆音 | **自然 `Ht`/`Ho`/`Hr`/`HG` 音色控制 + `Hd` 动态联动**与连音平滑 |
+| **渲染与改音速度** | 改一个音也要整句从头重算 | **整句一次推理 + 增量局部重渲**（只重算改动音符附近） |
 
 ### 核心特点（一看就懂）
 
-1. **为什么 `v0.4.0` 更像真人在唱？（专项自训练模型取代固定数学算法）**：
-   传统采样器主要依靠固定数学公式做循环拼接、变调或 EQ 滤波，因此一遇到超长音、大跨度升调或大调 `g` 就很容易出现“机械味”。从 `v0.4.0` 起，Melos 在送入声码器前加入了 **3 个由我们自己训练的轻量神经网络模型**（学习自真实真人歌声数据，已随包内置且 Apache-2.0 开源）：
-   - **长音不再机械重复**：模型会自动生成类似真人换气前轻微的声带微颤与气息变化，哪怕拖 8～15 秒长音也音准稳、音量稳，告别“循环鬼畜”或“电子风琴音”。
-   - **跨音高不变怪、改性别不糊字**：模型会在变调和修改声线时重新对齐发声质感，高音更圆润不刺耳，调 `g` 往男声或女声走时声线改变明显，且能保护 “s / sh / ch” 等齿音清晰不糊嘴。
-   - **唱法与怒音更立体自然**：`Ht`（用力感）、`Ho`（开口度）、`Hr`（清亮共鸣）与 `HG`（怒音撕裂）不再只是粗暴推高频或加失真，而是由模型按真人发声规律调节音色，同时自动控制音量防止爆音。
-   - 日常不需要处理时系统会**自动跳过以节省算力**，也可以随时在 `melos-server.yaml` 里单独开关每一项。
-2. **原生高速引擎、开箱共存不冲突（[`rust/`](rust/)）**：
+1. **四项自训练轻量化神经模型（全部 Apache-2.0 开源）**：
+   从 `v0.4.0` 起步并在 **`v0.6.0`** 扩充至 **4 个自有版权轻量化 ONNX 模型**（训练自真实真人歌声数据，随包内置，均可独立开关）：
+   - **`melos-hnsep.onnx`（`v0.6.0` 新增，9.96 MB）**：自研三路分离模型（谐波 / 气声 / 爆破音瞬态），取代原 59 MB 无独立权重协议的 `hnsep/vr/model.onnx`，在 DirectML 与 CPU 上提速 **2.2~4.7 倍**、让整合包瘦身约 50 MB，同时可在无声辅音头（`p/t/k`）还原被声码器抹平的瞬态颗粒感（`processing.transient_restore`）；仍保留旧版 `hnsep/vr/model.onnx` 自动回退兼容。
+   - **`melos-sustain-coart.onnx`**：为 8～15 秒长音补全自然声带微颤与气息演化，音准稳、音量稳，告别循环抽吸感。
+   - **`melos-pitch-formant.onnx`**：大跨度变调和调整 `g` 声线时对齐谐波与声道形态，同时保护 `s / sh / ch / t / f` 齿音清晰。
+   - **`melos-style-adapter.onnx`**：按真人发声规律调节 `Ht`（张力）、`Ho`（开口度）、`Hr`（清亮共鸣）与 `HG`（怒音），并配合 **`Hd` 帧级动态表情联动**与同源连音单调平滑（PCHIP）。
+2. **`v0.6.0` 整句声学与增量渲染优化**：
+   - **跨音符共振峰插值（`processing.coart_morph`）**：在元音交叠段采用 1D 最优传输（OT）平滑过渡共振峰，同时自动避让辅音起始区、`> 4.5 kHz` 齿音与低频基频主能量区。
+   - **声库内跨音高自锚定（`processing.intra_vb_anchor`）**：只读检索多音高声库内同源不同音高录音的频谱倾斜特征，缓和大跳音程时的音色断层。
+   - **增量局部声码器缓存（`processing.incremental_vocoder`）**：按帧哈希比对改动范围，单句内只改 1~2 个音符时只重跑局部声码器并做相位锁合拼接，无改动重渲直接跳过前段神经模型与声码器命中缓存。
+3. **原生高速引擎、开箱共存不冲突（[`rust/`](rust/)）**：
    - 无需安装 Python 或 PyTorch，安装即用；自带显卡加速（支持 Windows DirectML / NVIDIA / AMD / Intel 显卡、macOS CoreML、Linux CUDA 及纯 CPU 自动兼容）。
    - 所有程序、配置与缓存文件均使用 `melos` 专属命名，与旧版 `hifisampler` 同机共存互不干扰。
 3. **`melos-wavtool` 也能单独配合任何引擎使用**：
@@ -46,11 +51,11 @@
 
 无需安装 Rust、Python 或手动配置任何环境与模型依赖：
 
-1. 前往 [Releases](https://github.com/openhachimi/hifisampler/releases) 下载对应系统的 Melos All-in-One 一键整合包（Release 标题 `v0.4.0-melos`）：
-   - **Windows x64**：`melos-v0.4.0-win64-dml.zip`（内置 DirectML 加速与完整 ONNX 模型，支持 AMD / Intel / NVIDIA 独显、核显及纯 CPU）
-   - **macOS（Apple Silicon M 系列）**：`melos-v0.4.0-macos-arm64-coreml.tar.gz`（内置 arm64 CoreML / CPU ONNX Runtime 与完整 ONNX 模型）
-   - **macOS（Intel）**：`melos-v0.4.0-macos-x64-coreml.tar.gz`（内置 x86_64 CoreML / CPU ONNX Runtime 与完整 ONNX 模型）
-   - **Linux x64 / ARM64**：`melos-v0.4.0-linux-x64-aio.tar.gz` / `melos-v0.4.0-linux-arm64-aio.tar.gz`（内置 ONNX Runtime 与完整 ONNX 模型；若需只含 Apache-2.0 纯程序的压缩包，也可按平台选择 `*-bins-only.*`）
+1. 前往 [Releases](https://github.com/openhachimi/hifisampler/releases) 下载对应系统的 Melos All-in-One 一键整合包（Release 标题 `v0.6.0-melos`）：
+   - **Windows x64**：`melos-v0.6.0-win64-dml.zip`（内置 DirectML 加速与完整 ONNX 模型，支持 AMD / Intel / NVIDIA 独显、核显及纯 CPU）
+   - **macOS（Apple Silicon M 系列）**：`melos-v0.6.0-macos-arm64-coreml.tar.gz`（内置 arm64 CoreML / CPU ONNX Runtime 与完整 ONNX 模型）
+   - **macOS（Intel）**：`melos-v0.6.0-macos-x64-coreml.tar.gz`（内置 x86_64 CoreML / CPU ONNX Runtime 与完整 ONNX 模型）
+   - **Linux x64 / ARM64**：`melos-v0.6.0-linux-x64-aio.tar.gz` / `melos-v0.6.0-linux-arm64-aio.tar.gz`（内置 ONNX Runtime 与完整 ONNX 模型；若需只含 Apache-2.0 纯程序的压缩包，也可按平台选择 `*-bins-only.*`）
    - **版本号约定（与 `main` 分支区分）**：为避免与同仓库的 `hifisampler`（`main` 分支，采用奇数次版本号 `0.1.0` / `0.3.0` / `0.5.0`……）混淆，**Melos（`melos` 分支）从 `0.2.0` 起步并采用偶数次版本号**（`0.2.0`、`0.4.0`、`0.6.0`……）。同时 Melos 默认使用独立端口 `8574` 与独立信标 `~/.melos/server.json`，可与旧版同机共存互不干扰。
 2. **首次使用时初始化注册并预热服务**：
    - **Windows**：双击运行一次目录中的 `melos-start.bat`（会自动生成 `melos-server.yaml`、注册 `~/.melos/server.json` 并启动后台推理服务）。
@@ -106,8 +111,8 @@
    - `hifi_bench`（/ `hifi_bench.exe`）：延迟、吞吐、声学等价性与整句连续性基准套件
 2. 在引擎根目录放置 ONNX Runtime 动态库（Windows 下为支持 DirectML 的 `onnxruntime.dll`，或通过 `ORT_DYLIB_PATH` 指定）以及模型权重：
    - 声码器模型：`pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx`（上游获取：[openvpi/vocoders Releases](https://github.com/openvpi/vocoders/releases)）
-   - 谐噪分离模型（可选，启用 `Hb` / `Hv` 或回退机械 `Ht` / `Ho` / `Hr` 时需要）：`hnsep/vr/model.onnx`（上游权重：[yxlllc/vocal-remover `hnsep_240512`](https://github.com/yxlllc/vocal-remover/releases/tag/hnsep_240512)，可用 `hnsep/convert_hnsep_to_onnx.py` 导出；在 `melos-server.yaml` 中将 `hnsep_model_path` 设为 `""` 时可在无 HN-SEP 情况下独立运行）
-   - Melos `v0.4.0` 神经声学模型（可选，可从对应 AIO Release 的 `neural/` 目录提取或使用 `melos_neural/` 脚本自行训练导出；缺失时服务端自动优雅降级为传统机械/解析 DSP）：
+   - Melos Apache-2.0 自研神经模型（可从对应 `v0.6.0` AIO Release 的 `neural/` 目录提取或使用 `melos_neural/` 脚本自行训练导出；缺失时服务端自动优雅降级）：
+     - `neural/melos-hnsep.onnx`（三路谐波 / 气声 / 爆破音瞬态分离模型；仍兼容旧版 `hnsep/vr/model.onnx` 自动回退，或设 `hnsep_model_path: ""` 关闭）
      - `neural/melos-sustain-coart.onnx`
      - `neural/melos-pitch-formant.onnx`
      - `neural/melos-style-adapter.onnx`
@@ -124,7 +129,7 @@
 | :--- | :--- | :--- |
 | `performance.device` | `"auto"` | 运算设备：`"auto"`（自动优先显卡加速，不可用时切回 CPU）、`"dml"`、`"cuda"`、`"coreml"` 或 `"cpu"` |
 | `performance.hnsep_device` | `"auto"` | 气声分离模型运行设备（默认跟随主设备，老电脑核显可改为 `"cpu"`） |
-| `performance.neural_device` | `"auto"` | `v0.4.0` 三项 AI 增强模型运行设备（默认跟随主设备，显存紧张可改为 `"cpu"`） |
+| `performance.neural_device` | `"auto"` | Melos 神经声学模型运行设备（默认跟随主设备，显存紧张可改为 `"cpu"`） |
 | `performance.max_workers` | `2` | 并行工作线程数（推荐 `2`–`4`） |
 | `performance.idle_timeout` | `0` | 空闲自动退出时间（秒，`0` 为常驻；自动拉起模式默认空闲 10 分钟后自动释放内存与显存） |
 | `processing.wave_norm` | `true` | 开启自动音量平衡，配合 `P` 参数防止不同音符忽大忽小 |
@@ -133,6 +138,10 @@
 | `processing.neural_sustain_coart` | `true` | 开启 AI 长音呼吸感与连音过渡优化 |
 | `processing.neural_pitch_formant` | `true` | 开启 AI 跨音高自然对齐与“不糊齿音”的 `g` 声线调整 |
 | `processing.neural_style_adapter` | `true` | 开启 AI 唱法（`Ht` / `Ho` / `Hr`）与怒音（`HG`）控制 |
+| `processing.coart_morph` | `true` | 开启跨音符元音共振峰 1D OT 平滑过渡（自动保护辅音头、齿音与基频区） |
+| `processing.intra_vb_anchor` | `true` | 开启多音高声库内只读跨音高音色倾斜自锚定 |
+| `processing.incremental_vocoder` | `true` | 开启整句增量缓存，局部改音只重渲改动区段 |
+| `processing.transient_restore` | `true` | 配合三路 `melos-hnsep.onnx` 还原无声清塞音（`p/t/k`）瞬态爆发 |
 | `processing.peak_limit` | `1.0` | 防爆音最大电平上限（`0.0`–`1.0`） |
 
 ### 服务端状态与诊断接口
@@ -184,8 +193,8 @@ _注：为避免与传统 UTAU 重采样器同名但定义不同的 `B`、`V` �
 > 仓库本体源码与纯可执行程序基于 Apache-2.0 开源；由于 All-in-One 一键整合包内部捆绑了第三方预训练神经网络模型权重，**任何包含预训练模型权重的 All-in-One 整合包仅限非商业用途（Non-Commercial Only），禁止售卖、收费分发或作为商业产品的一部分重新分发**，并须遵循下方各组件的许可要求：
 
 1. **Melos 引擎源码、二进制程序与自研神经模型 — [Apache License 2.0](LICENSE)**
-   - `rust/` 下的全部 Rust 引擎代码、`melos_neural/` 训练与导出代码及 Melos 原创自训练权重（`neural/melos-sustain-coart.onnx`、`neural/melos-pitch-formant.onnx`、`neural/melos-style-adapter.onnx`）均采用 **Apache-2.0** 协议开源分发。
-   - `hnsep/` 目录下的网络结构与 ONNX 导出辅助脚本（`nets.py`、`layers.py`、`convert_hnsep_to_onnx.py`）源自 [`tsurumeso/vocal-remover`](https://github.com/tsurumeso/vocal-remover) 与 [`yxlllc/vocal-remover`](https://github.com/yxlllc/vocal-remover)，遵循 **[MIT License](hnsep/LICENSE)**（Copyright (c) 2019 tsurumeso）。
+   - `rust/` 下的全部 Rust 引擎代码、`melos_neural/` 训练与导出代码及 Melos 全部 4 个原创自训练权重（`neural/melos-hnsep.onnx`、`neural/melos-sustain-coart.onnx`、`neural/melos-pitch-formant.onnx`、`neural/melos-style-adapter.onnx`）均采用 **Apache-2.0** 协议开源分发。
+   - `hnsep/` 目录下的旧版网络结构与 ONNX 导出辅助脚本（`nets.py`、`layers.py`、`convert_hnsep_to_onnx.py`）源自 [`tsurumeso/vocal-remover`](https://github.com/tsurumeso/vocal-remover) 与 [`yxlllc/vocal-remover`](https://github.com/yxlllc/vocal-remover)，遵循 **[MIT License](hnsep/LICENSE)**（Copyright (c) 2019 tsurumeso）。自 `v0.6.0` 起，Melos AIO 整合包已改用 Apache-2.0 自研 `neural/melos-hnsep.onnx`，不再打包旧版 `hnsep/vr/model.onnx`。
 2. **`pc-nsf-hifigan` 声码器预训练权重 — [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)**
    - 由 [OpenVPI Team](https://github.com/openvpi/vocoders) 提供（DiffSinger 社区声码器企划，AIO 内置原版官方 ONNX 导出权重）。
    - 二次分发任何包含该声码器权重的整合包或镜像时，**必须**：
@@ -193,9 +202,8 @@ _注：为避免与传统 UTAU 重采样器同名但定义不同的 `B`、`V` �
      2. 附上 CC BY-NC-SA 4.0 许可证副本或链接，若涉及权重修改需以相同协议共享（`SA`）；
      3. 完整保留 `pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/` 目录下的 `NOTICE.txt`、`NOTICE.zh-CN.txt` 与 `STATEMENTS.txt`，不得删改其中的全体声库授权人及公开数据集致谢名单；
      4. 若对权重做过微调或修改，需附加修改说明（本整合包保持原版官方权重未作参数调整）。
-3. **`hnsep` 谐噪分离预训练权重 — 原作者 [`yxlllc`](https://github.com/yxlllc) 版权所有（无独立商业授权）**
-   - 来自 [`yxlllc/vocal-remover` Release `hnsep_240512`](https://github.com/yxlllc/vocal-remover/releases/tag/hnsep_240512)（`hnsep/vr/model.onnx` 为原版 `vr/model.pt` 经 `convert_hnsep_to_onnx.py` 等价导出的 ONNX 推理图，未变更训练参数）。
-   - 注意：上游源码仓库使用 MIT License，但 `hnsep_240512.zip` 权重压缩包本身未附带单独的权重或训练数据许可证声明。若您需要进行严格的二次分发或商业合规审计，请**勿**再分发 `hnsep` 权重文件——可在 `melos-server.yaml` 中将 `hnsep_model_path` 设为空字符串 `""` 以无 HN-SEP 方式纯 Apache-2.0/CC 合规运行，或引导终端用户从上游 Release 自行获取。
+3. **可选旧版 `hnsep` 权重（`v0.6.0+` AIO 不再内置）**
+   - 若用户手动从 [`yxlllc/vocal-remover` Release `hnsep_240512`](https://github.com/yxlllc/vocal-remover/releases/tag/hnsep_240512) 获取并放置旧版 `hnsep/vr/model.onnx`，请自行遵守上游非商业与再分发约束。
 
 ---
 

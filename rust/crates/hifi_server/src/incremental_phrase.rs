@@ -560,6 +560,52 @@ impl PhraseWaveformPatchCache {
         None
     }
 
+    /// Attempts an instant `0`-dirty-frame exact cache hit against `new_hashes`, allowing callers
+    /// to bypass upstream phrase neural hooks (`PitchFormant` / `SustainCoart` / `StyleAdapter`)
+    /// as well as the vocoder when the entire conditioned phrase input is unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_exact_hit(
+        &self,
+        output_path: &Path,
+        n_mels: usize,
+        total_frames: usize,
+        hop_size: usize,
+        sample_rate: u32,
+        phrase_scale: f64,
+        new_hashes: &Arc<Vec<u64>>,
+    ) -> Option<Vec<f32>> {
+        if total_frames == 0 || hop_size == 0 || new_hashes.len() != total_frames {
+            return None;
+        }
+        let phrase_scale_bits = canonical_f64_bits(phrase_scale);
+        let (prev_hashes, prev_wav) = self.lookup_candidate(
+            output_path,
+            n_mels,
+            total_frames,
+            hop_size,
+            sample_rate,
+            phrase_scale_bits,
+            new_hashes,
+        )?;
+        if matches!(
+            plan_incremental_patches(&prev_hashes, new_hashes),
+            PatchPlan::ExactHit
+        ) {
+            self.store_entry(
+                output_path,
+                n_mels,
+                total_frames,
+                hop_size,
+                sample_rate,
+                phrase_scale_bits,
+                Arc::clone(new_hashes),
+                Arc::clone(&prev_wav),
+            );
+            return Some((*prev_wav).clone());
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn store_entry(
         &self,
