@@ -16,29 +16,29 @@ Traditional UTAU / OpenUtau resamplers render every note one by one and then ove
 
 | Singing Experience | Traditional Single-Note Engines | Melos (`melos` + `melos-wavtool`) |
 | :--- | :--- | :--- |
-| **Note Transitions (Legato / VCV)** | Per-note renders faded together; prone to seam dips | **Full-phrase continuous synthesis** + vowel formant morphing (`coart_morph`) |
+| **Note Transitions (Legato / VCV)** | Per-note renders faded together; prone to seam dips | **Full-phrase continuous synthesis** + smooth vowel transition (`coart_morph`) |
 | **Long Holds (8–15s Sustains)** | Audible loop pumping or flat synthetic buzz | **Natural breath evolution** and steady volume on sustained notes |
-| **Breathiness & Plosives (`Hb`/`Hv`)** | Slow 59 MB separator; vocoder smears `p/t/k` bursts | **Apache-2.0 3-way `melos-hnsep.onnx`** (`2.2x–4.7x` faster) + plosive transient restoration |
-| **Wide Pitch Shifts & `g` (Gender)** | High notes sound thin/chipmunky; low `g` slurs `s/sh` | **Fuller high notes, intra-voicebank register anchoring & clear `s/sh`** |
-| **Vocal Style, Growl & Dynamics** | Per-note flat flags; high tension clips easily | **Natural `Ht`/`Ho`/`Hr`/`HG` shaping + `Hd` dynamic expression** & smooth slur interpolation |
-| **Render & Re-edit Speed** | Every 1-note edit re-runs the whole phrase | **1 run per phrase + incremental patch vocoding** (re-vocodes only edited notes) |
+| **Breathiness & Plosives (`Hb`/`Hv`)** | Slow 59 MB separator; vocoder smears `p/t/k` bursts | **Self-trained Apache-2.0 `melos-hnsep.onnx`** (`2.2x–4.7x` faster) + crisp plosive bursts |
+| **Wide Pitch Shifts & `g` (Gender)** | High notes sound thin/chipmunky; low `g` slurs `s/sh` | **Fuller high notes, smoother pitch leaps & clear `s/sh`** |
+| **Vocal Style, Growl & Dynamics** | Per-note flat flags; high tension clips easily | **Natural `Ht`/`Ho`/`Hr`/`HG` shaping + `Hd` dynamic expression** & smooth legato |
+| **Render & Re-edit Speed** | Every 1-note edit re-runs the whole phrase | **1 run per phrase + local re-render cache** (unchanged = instant, 1-note edit = local patch) |
 
 ### Key Highlights (In Plain Terms)
 
-1. **Four Compact Self-Trained Neural Models (Apache-2.0)**:
-   Starting from `v0.4.0` and expanded in **`v0.6.0`**, Melos bundles **four lightweight ONNX models** trained on real singing recordings under Apache-2.0:
-   - **`melos-hnsep.onnx` (New in `v0.6.0`, 9.96 MB)**: Replaces the legacy 59 MB `hnsep/vr/model.onnx` with a 3-way harmonic / breath / plosive-transient separator (`2.2x–4.7x` faster on DirectML and CPU), cutting AIO package size by ~50 MB while restoring crisp unvoiced stop-consonant (`p/t/k`) bursts smeared by Mel vocoding (`processing.transient_restore`). Legacy `hnsep/vr/model.onnx` remains supported as an optional fallback.
-   - **`melos-sustain-coart.onnx`**: Predicts realistic subtle breath evolution and vocal life during 8–15s holds with steady volume, eliminating loop pumping and organ-like buzz.
-   - **`melos-pitch-formant.onnx`**: Re-shapes pitched harmonics and vocal-tract formants naturally while protecting crisp consonants (`s/sh/ch/t/f`) when shifting `g`.
-   - **`melos-style-adapter.onnx`**: Shapes `Ht` (tension), `Ho` (openness), `Hr` (bright ring), and `HG` (growl) with balanced loudness, now driven at frame rate by **`Hd` dynamic expression coupling** and monotonic PCHIP slur smoothing.
-2. **Phrase-Level Acoustic & Speed Upgrades in `v0.6.0`**:
-   - **Vowel Formant Coarticulation (`processing.coart_morph`)**: Uses 1D Optimal-Transport formant warping across vowel overlaps (while protecting consonant attacks, sibilants `> 4.5 kHz`, and low-frequency voicing cores).
-   - **Intra-Voicebank Self-Anchoring (`processing.intra_vb_anchor`)**: Lazily inspects sibling pitch recordings inside multi-pitch voicebanks (read-only) to anchor spectral tilt across wide pitch jumps.
-   - **Sub-Phrase Incremental Vocoding (`processing.incremental_vocoder`)**: Caches phrase waveforms and hashes per frame so editing 1–2 notes only re-vocodes the edited span with phase-locked stitching, and unchanged re-renders return directly from cache.
+1. **Four Compact Self-Trained AI Models (All Apache-2.0)**:
+   Starting from `v0.4.0` and expanded in **`v0.6.0`**, Melos bundles **four lightweight ONNX models** trained on real singing recordings under Apache-2.0 — **every model can be toggled off independently to return to classic DSP**:
+   - **`melos-hnsep.onnx` (New in `v0.6.0`, 9.96 MB)**: Replaces the legacy 59 MB `hnsep/vr/model.onnx` primarily for **speed and smaller package size** (`2.2x–4.7x` faster on GPU and CPU, cutting ~44 MB from the AIO download) while preserving crisp `p/t/k` plosive consonant attacks (`processing.transient_restore`). Legacy `hnsep/vr/model.onnx` remains supported if you prefer it.
+   - **`melos-sustain-coart.onnx`**: Adds natural subtle breath evolution during 8–15s holds with steady pitch and volume, replacing mechanical loop pumping.
+   - **`melos-pitch-formant.onnx`**: Keeps wide pitch shifts fuller and protects crisp `s/sh/ch/t/f` consonants when shifting `g`.
+   - **`melos-style-adapter.onnx`**: Shapes `Ht` (tension), `Ho` (openness), `Hr` (brightness), and `HG` (growl) with balanced loudness, plus **`Hd` dynamic expression** (louder/higher notes automatically gain presence while quiet phrases soften smoothly).
+2. **Practical Singing & Editing Upgrades in `v0.6.0`**:
+   - **Smoother Vowel Transitions (`processing.coart_morph`)**: Blends vowels naturally across note overlaps while leaving consonant attacks and `s/sh` sibilants sharp.
+   - **Natural Wide Pitch Leaps (`processing.intra_vb_anchor`)**: References sibling pitch recordings inside multi-pitch voicebanks automatically to keep tone consistent across big jumps.
+   - **Instant Re-render Cache & Local Patching (`processing.incremental_vocoder`)**: Reuses cached phrase audio so unchanged re-renders finish in `0 ms`, and editing 1–2 notes only recalculates the edited neighborhood.
 3. **Fast Native Engine & Zero Conflict with `hifisampler` ([`rust/`](rust/))**:
-   - No Python or PyTorch installation required. Hardware acceleration works out of the box (DirectML for AMD / Intel / NVIDIA GPUs on Windows, CoreML on macOS, CUDA / CPU on Linux).
+   - No Python or PyTorch installation required. Hardware acceleration works out of the box (DirectML for AMD / Intel / NVIDIA GPUs on Windows, CoreML on macOS, CUDA / CPU on Linux), with automatic CPU acceleration tailored to your processor.
    - Every binary, config, cache, and port uses isolated `melos` naming so it sits safely beside `hifisampler`.
-3. **`melos-wavtool` Also Works Standalone with Any Resampler**:
+4. **`melos-wavtool` Also Works Standalone with Any Resampler**:
    - Even when mixing in other resamplers (`fresamp`, `moresampler`, `TIPS`, `straycat`, `hifisampler`, etc.), `melos-wavtool` stitches transitions quickly with fewer clicks, better overlap alignment, and zero project clutter.
 
 > For architecture internals and detailed benchmarks, see [`rust/BENCHMARK_REPORT.md`](rust/BENCHMARK_REPORT.md).
@@ -135,14 +135,27 @@ No Rust toolchain, Python installation, or manual dependency/model setup require
 | `processing.wave_norm` | `true` | Balances note loudness automatically when using the `P` flag |
 | `processing.auto_vocal_fry` | `true` | Adds subtle vocal fry on deep pitch scoops (steps aside when `HG` growl is active) |
 | `processing.loop_mode` | `true` | Classic sustain loop fallback (automatically superseded by AI sustain when `neural_sustain_coart` is on, unless `He` flag is set on a note) |
-| `processing.neural_sustain_coart` | `true` | Enables AI natural breathing sustain & smooth transitions |
-| `processing.neural_pitch_formant` | `true` | Enables AI wide pitch-shift cleanup & consonant-safe `g` voice shaping |
-| `processing.neural_style_adapter` | `true` | Enables AI vocal style (`Ht` / `Ho` / `Hr`) & growl (`HG`) shaping |
-| `processing.coart_morph` | `true` | Enables 1D Optimal-Transport vowel formant morphing across note overlaps (consonant/sibilant/voicing-core protected) |
-| `processing.intra_vb_anchor` | `true` | Read-only cross-pitch spectral tilt anchoring across sibling pitch samples in multi-pitch voicebanks |
-| `processing.incremental_vocoder` | `true` | Reuses cached phrase audio and re-vocodes only edited note spans on re-render |
-| `processing.transient_restore` | `true` | Restores unvoiced plosive consonant bursts (`p/t/k`) using 3-way `melos-hnsep.onnx` |
+| `processing.neural_sustain_coart` | `true` | Enables AI natural breathing sustain & smooth transitions (`false` = classic loop/stretch) |
+| `processing.neural_pitch_formant` | `true` | Enables consonant-safe `g` voice shaping & pitch cleanup (`false` = classic linear `g` shift) |
+| `processing.neural_style_adapter` | `true` | Enables AI vocal style (`Ht`/`Ho`/`Hr`) & growl (`HG`) shaping (`false` = classic DSP tension/growl) |
+| `processing.coart_morph` | `true` | Smooths vowel transitions across note overlaps while protecting consonant attacks & `s/sh` |
+| `processing.intra_vb_anchor` | `true` | References sibling pitch samples in multi-pitch voicebanks for consistent tone across big pitch jumps |
+| `processing.incremental_vocoder` | `true` | Reuses cached phrase audio (instant on unchanged re-render, local patch on 1-note edits) |
+| `processing.transient_restore` | `true` | Preserves crisp `p/t/k` plosive consonant bursts with `melos-hnsep.onnx` |
 | `processing.peak_limit` | `1.0` | Maximum output waveform peak ceiling (`0.0`–`1.0`) |
+
+### Prefer the Classic Sound? Switching Back to Legacy Modes
+
+If you prefer the classic `hifisampler` or `Melos v0.2` behavior for any specific effect, you don't need to downgrade — toggle the matching option to `false` under `processing:` in `melos-server.yaml` and restart `melos-server`:
+
+| Classic Behavior You Want | Setting in `melos-server.yaml` | What Happens |
+| :--- | :--- | :--- |
+| **Classic linear `g` gender shift** | `neural_pitch_formant: false` | Reverts to classic linear `g` formant shifting (identical to `hifisampler`) |
+| **Classic `Ht` / `Ho` / `Hr` / `HG`** | `neural_style_adapter: false` | Reverts to classic physical DSP tension, Klatt resonators, and square-LFO growl *(note: `Hd` relies on `StyleAdapter` and is disabled when off)* |
+| **Classic sustain loop** | `neural_sustain_coart: false` | Reverts to classic `loop_mode` looping (or keep enabled and add `He` flag per note) |
+| **Disable `v0.6` acoustic extras** | `coart_morph: false`<br>`intra_vb_anchor: false`<br>`transient_restore: false` | Disables vowel transition morphing, cross-pitch tone anchoring, and plosive restoration |
+| **Legacy 59 MB breath separator** | `model.hnsep_model_path: "./hnsep/vr/model.onnx"` | Uses legacy 2-way separation if you place the file back (`""` disables HN-SEP entirely) |
+| **Classic single-note rendering** | Set OpenUtau Wavtool to `convergence` / `simple` | `melos` automatically falls back to standard per-note synthesis |
 
 ### Telemetry & Health Endpoints
 
@@ -170,7 +183,7 @@ Import `melos.yaml` in the native OpenUtau client to enable all supported expres
   - Range: `-100` to `100` | Default: `0`
 - **HG:** Growl / distortion effect.
   - Range: `0` to `100` | Default: `0`
-- **Hd:** Frame-rate dynamic expression coupling (couples amplitude envelope & pitch dynamics into smooth per-frame `Ht` tension, `Hr` brightness, and inverse `Hb` breathiness).
+- **Hd:** Dynamic expression (automatically adds presence and brightness on louder/higher phrases and softens on quiet passages, reducing manual curve drawing).
   - Range: `-100` to `100` | Default: `0`
 - **P (`norm`):** Note-level loudness normalization strength targeting -16 LUFS (requires `wave_norm: true`).
   - Range: `0` to `100` | OpenUtau expression default: `86` (CLI fallback default: `100`)

@@ -2,7 +2,7 @@
 
 [中文文档](README_zh_cn.md) | [English Document](README.md) | [Python 分支（hifisampler / `main`）](https://github.com/openhachimi/hifisampler/blob/main/README_zh_cn.md)
 
-基于 [pc-nsf-hifigan](https://github.com/openvpi/vocoders)、HN-SEP 与 **Melos 专项自训练轻量化神经声学模型**构建的纯 Rust UTAU / OpenUtau 歌声合成引擎（`melos` 分支），支持在原生 OpenUtau 客户端实现**整句连续合成**，跨平台支持 Windows、Linux 与 macOS，兼容 NVIDIA、AMD、Intel 显卡及纯 CPU 运行。
+基于 [pc-nsf-hifigan](https://github.com/openvpi/vocoders)、HN-SEP 与 **Melos 自训练轻量化神经模型**构建的纯 Rust UTAU / OpenUtau 歌声合成引擎（`melos` 分支），支持在原生 OpenUtau 客户端实现**整句连续合成**，跨平台支持 Windows、Linux 与 macOS，兼容 NVIDIA、AMD、Intel 显卡及纯 CPU 运行。
 
 **如果您用于人力 VOCALOID（音MAD），推荐使用我们的 [Hachimisampler](https://github.com/openhachimi/hachimisampler)。**
 
@@ -16,30 +16,30 @@
 
 | 使用体验 | 传统单音引擎 | Melos（`melos` + `melos-wavtool`） |
 | :--- | :--- | :--- |
-| **连音过渡（VCV/CVVC）** | 单音各自生成再硬拼，交界容易音量凹陷 | **整句连续合成** + 元音共振峰平滑过渡（`coart_morph`） |
+| **连音过渡（VCV/CVVC）** | 单音各自生成再硬拼，交界容易音量凹陷 | **整句连续合成** + 字间元音平滑过渡（`coart_morph`） |
 | **长音表现（8–15 秒拖音）** | 机械循环有“抽吸感”，或平直像电子风琴 | **AI 自动补全自然呼吸感**，音量平稳不发死 |
-| **气声分离与清塞音（`Hb`/`Hv`）** | 59 MB 旧分离模型偏慢；声码器易糊 `p/t/k` 爆发音 | **自研 Apache-2.0 三路 `melos-hnsep.onnx`**（快 2.2~4.7 倍）+ 辅音瞬态还原 |
-| **大跨度升调与 `g`（性别）** | 升调尖刺像花栗鼠，`g` 调低容易糊齿音 | **高音更圆润、多音高声库自锚定、改声线不糊齿音** |
-| **唱法、怒音与动态起伏** | 逐音固定参数；高张力容易爆音 | **自然 `Ht`/`Ho`/`Hr`/`HG` 音色控制 + `Hd` 动态联动**与连音平滑 |
-| **渲染与改音速度** | 改一个音也要整句从头重算 | **整句一次推理 + 增量局部重渲**（只重算改动音符附近） |
+| **气声分离与爆破音（`Hb`/`Hv`）** | 59 MB 旧分离模型偏慢；声码器易糊 `p/t/k` 爆发音 | **自研免费开源分离模型 `melos-hnsep.onnx`**（快 2.2~4.7 倍）+ 保住爆破音清晰度 |
+| **大跨度升调与 `g`（性别）** | 升调尖刺像花栗鼠，`g` 调低容易糊齿音 | **高音更圆润、大跳变调更贴近原声库、改声线不糊齿音** |
+| **唱法、怒音与动态起伏** | 逐音固定参数；高张力容易爆音 | **自然 `Ht`/`Ho`/`Hr`/`HG` 唱腔控制 + `Hd` 动态强弱联动**与连音平滑 |
+| **渲染与改音速度** | 改一个音也要整句从头重算 | **整句一次合成 + 局部重算缓存**（没改直接秒出，改单音只重算附近） |
 
 ### 核心特点（一看就懂）
 
-1. **四项自训练轻量化神经模型（全部 Apache-2.0 开源）**：
-   从 `v0.4.0` 起步并在 **`v0.6.0`** 扩充至 **4 个自有版权轻量化 ONNX 模型**（训练自真实真人歌声数据，随包内置，均可独立开关）：
-   - **`melos-hnsep.onnx`（`v0.6.0` 新增，9.96 MB）**：自研三路分离模型（谐波 / 气声 / 爆破音瞬态），取代原 59 MB 无独立权重协议的 `hnsep/vr/model.onnx`，在 DirectML 与 CPU 上提速 **2.2~4.7 倍**、让整合包瘦身约 50 MB，同时可在无声辅音头（`p/t/k`）还原被声码器抹平的瞬态颗粒感（`processing.transient_restore`）；仍保留旧版 `hnsep/vr/model.onnx` 自动回退兼容。
-   - **`melos-sustain-coart.onnx`**：为 8～15 秒长音补全自然声带微颤与气息演化，音准稳、音量稳，告别循环抽吸感。
-   - **`melos-pitch-formant.onnx`**：大跨度变调和调整 `g` 声线时对齐谐波与声道形态，同时保护 `s / sh / ch / t / f` 齿音清晰。
-   - **`melos-style-adapter.onnx`**：按真人发声规律调节 `Ht`（张力）、`Ho`（开口度）、`Hr`（清亮共鸣）与 `HG`（怒音），并配合 **`Hd` 帧级动态表情联动**与同源连音单调平滑（PCHIP）。
-2. **`v0.6.0` 整句声学与增量渲染优化**：
-   - **跨音符共振峰插值（`processing.coart_morph`）**：在元音交叠段采用 1D 最优传输（OT）平滑过渡共振峰，同时自动避让辅音起始区、`> 4.5 kHz` 齿音与低频基频主能量区。
-   - **声库内跨音高自锚定（`processing.intra_vb_anchor`）**：只读检索多音高声库内同源不同音高录音的频谱倾斜特征，缓和大跳音程时的音色断层。
-   - **增量局部声码器缓存（`processing.incremental_vocoder`）**：按帧哈希比对改动范围，单句内只改 1~2 个音符时只重跑局部声码器并做相位锁合拼接，无改动重渲直接跳过前段神经模型与声码器命中缓存。
-3. **原生高速引擎、开箱共存不冲突（[`rust/`](rust/)）**：
-   - 无需安装 Python 或 PyTorch，安装即用；自带显卡加速（支持 Windows DirectML / NVIDIA / AMD / Intel 显卡、macOS CoreML、Linux CUDA 及纯 CPU 自动兼容）。
+1. **四个自训练轻量化 AI 模型（全部 Apache-2.0 开源）**：
+   从 `v0.4.0` 起步并在 **`v0.6.0`** 扩充至 **4 个自有版权轻量化 ONNX 模型**（基于真人歌声训练，随整合包内置，**全部可以按需单独开关或切回旧版经典算法**）：
+   - **`melos-hnsep.onnx`（`v0.6.0` 新增，9.96 MB）**：自训练气声分离模型，取代原来 59 MB 的旧分离模型。核心目标是**提速与瘦身**：在显卡与 CPU 上提速 **2.2~4.7 倍**、让整合包瘦身约 44 MB，同时顺带保住 `p / t / k` 等开口爆破音的清晰度（`processing.transient_restore`）；也保留手动放回旧版 `hnsep/vr/model.onnx` 的兼容支持。
+   - **`melos-sustain-coart.onnx`**：为 8～15 秒长音补全自然气息起伏，音准稳、音量稳，告别老式机械循环的抽吸感。
+   - **`melos-pitch-formant.onnx`**：大跨度变调和调整 `g` 声线时让高音更圆润自然，同时保住 `s / sh / ch / t / f` 齿音不发糊。
+   - **`melos-style-adapter.onnx`**：按真人发声规律调节 `Ht`（力度张力）、`Ho`（开口度）、`Hr`（明亮度）与 `HG`（怒音），并支持 **`Hd` 动态强弱表情**（声音越大音越高越有力，轻声自动柔和）与连音平滑过渡。
+2. **`v0.6.0` 实用听感与改音提速优化**：
+   - **字间连唱更顺滑（`processing.coart_morph`）**：两个字连在一起唱时自动平滑元音过渡，消除交界处发空发断，同时避开字头辅音和齿音，不磨糊咬字。
+   - **大跨度变调更贴合原声库（`processing.intra_vb_anchor`）**：遇到多音阶声库时自动参考同一声库不同音高的录音音色，减少大跳音程突然变尖或发闷的断层感。
+   - **局部改音加速与缓存秒回（`processing.incremental_vocoder`）**：自动记住上次渲染结果，没改内容再次渲染直接 `0 秒` 秒出；一整句里只改一两个音符时，只重新计算改动附近，没动的部分直接复用。
+3. **纯原生高速引擎、与旧版共存不冲突（[`rust/`](rust/)）**：
+   - 无需安装 Python 或 PyTorch，下载解压就能用；自带显卡加速（支持 Windows 独显/核显、macOS CoreML、Linux CUDA 及纯 CPU 自动兼容），底层计算自动适配电脑处理器提速。
    - 所有程序、配置与缓存文件均使用 `melos` 专属命名，与旧版 `hifisampler` 同机共存互不干扰。
-3. **`melos-wavtool` 也能单独配合任何引擎使用**：
-   - 就算轨道里用的是其他重采样器，也可以单独选用 `melos-wavtool` 来负责拼接——启动极快、不额外拖慢渲染，还能自动消咔嗒声、对齐元音相位，让衔接更干净饱满。
+4. **`melos-wavtool` 也能单独配合任何引擎使用**：
+   - 就算轨道里用的是其他重采样器，也可以单独选用 `melos-wavtool` 来负责拼接——启动极快、不额外拖慢渲染，还能自动消咔嗒声、对齐交界过渡，让衔接更干净饱满。
 
 > 想了解底层技术细节与基准测试数据，请参阅 [`rust/BENCHMARK_REPORT.md`](rust/BENCHMARK_REPORT.md)。
 
@@ -66,7 +66,7 @@
      1. 将整合包中的 `melos.exe`（macOS / Linux 为 `melos`）与 `melos.yaml` 复制到 OpenUtau 的 `Resamplers` 文件夹（macOS / Linux 默认位于 `~/.local/share/OpenUtau/Resamplers/` 或 `~/Library/Application Support/OpenUtau/Resamplers/`）；
      2. 将 `melos-wavtool.exe`（macOS / Linux 为 `melos-wavtool`）复制到 OpenUtau 的 `Wavtools` 文件夹（注：`melos` 内置双角色自动识别，复制一份 `melos` / `melos.exe` 放入 `Wavtools` 文件夹同样可用）；
      3. 在 OpenUtau 轨道头将 **重采样器（Resampler）** 设为 `melos.exe`（/ `melos`），将 **拼接器（Wavtool）** 设为 `melos-wavtool.exe`（/ `melos-wavtool`）。
-   - **独立通用 Wavtool 用法（无需启动服务端或下载模型）**：即使只使用 `fresamp`、`moresampler`、`TIPS`、`doppeltler`、`hifisampler`、`straycat`、`worldline` 等其他重采样器，也可以单独从 `*-bins-only.*` 或整合包中仅复制 `melos-wavtool.exe`（/ `melos-wavtool`）到 OpenUtau `Wavtools` 文件夹直接使用；同一轨道内混用 `melos` 与第三方采样器时亦会自动无缝协同。
+   - **独立通用 Wavtool 用法（无需启动服务端或下载模型）**：即使只使用 `fresamp`、`moresampler`、`TIPS`、`doppeltler`、`hifisampler`、`straycat`、`worldline` 等其他重采样器，也可以单独从 `*-bins-only.*` 或整合包中仅复制 `melos-wavtool.exe`（/ `melos-wavtool`）到 OpenUtau `Wavtools` 文件夹直接使用；同一轨道内混用 `melos` 与第三方采样器时也能自动平滑衔接。
    - **单音兼容用法（可选）**：若需搭配 OpenUtau 内置 `convergence` / `simple` 拼接器，仅将 `melos.exe`（/ `melos`）与 `melos.yaml` 放入 `Resamplers` 文件夹即可，`melos` 会自动回退为标准单音合成。
 4. 在钢琴卷帘左下角点击 **`⚙`（表情设置） ->「添加渲染器建议的所有表情」->「应用」**，即可使用全部表情参数。
 
@@ -111,7 +111,7 @@
    - `hifi_bench`（/ `hifi_bench.exe`）：延迟、吞吐、声学等价性与整句连续性基准套件
 2. 在引擎根目录放置 ONNX Runtime 动态库（Windows 下为支持 DirectML 的 `onnxruntime.dll`，或通过 `ORT_DYLIB_PATH` 指定）以及模型权重：
    - 声码器模型：`pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx`（上游获取：[openvpi/vocoders Releases](https://github.com/openvpi/vocoders/releases)）
-   - Melos Apache-2.0 自研神经模型（可从对应 `v0.6.0` AIO Release 的 `neural/` 目录提取或使用 `melos_neural/` 脚本自行训练导出；缺失时服务端自动优雅降级）：
+   - Melos Apache-2.0 自研神经模型（可从对应 `v0.6.0` AIO Release 的 `neural/` 目录提取或使用 `melos_neural/` 脚本自行训练导出；缺失时服务端会自动回退到基础路径）：
      - `neural/melos-hnsep.onnx`（三路谐波 / 气声 / 爆破音瞬态分离模型；仍兼容旧版 `hnsep/vr/model.onnx` 自动回退，或设 `hnsep_model_path: ""` 关闭）
      - `neural/melos-sustain-coart.onnx`
      - `neural/melos-pitch-formant.onnx`
@@ -135,18 +135,31 @@
 | `processing.wave_norm` | `true` | 开启自动音量平衡，配合 `P` 参数防止不同音符忽大忽小 |
 | `processing.auto_vocal_fry` | `true` | 深音高下潜时自动加入自然声门气泡音（开启 `HG` 怒音时自动避让） |
 | `processing.loop_mode` | `true` | 经典长音循环开关（开启 `neural_sustain_coart` 时优先使用更自然的 AI 长音；需某音单独用老式循环可加 `He` 参数） |
-| `processing.neural_sustain_coart` | `true` | 开启 AI 长音呼吸感与连音过渡优化 |
-| `processing.neural_pitch_formant` | `true` | 开启 AI 跨音高自然对齐与“不糊齿音”的 `g` 声线调整 |
-| `processing.neural_style_adapter` | `true` | 开启 AI 唱法（`Ht` / `Ho` / `Hr`）与怒音（`HG`）控制 |
-| `processing.coart_morph` | `true` | 开启跨音符元音共振峰 1D OT 平滑过渡（自动保护辅音头、齿音与基频区） |
-| `processing.intra_vb_anchor` | `true` | 开启多音高声库内只读跨音高音色倾斜自锚定 |
-| `processing.incremental_vocoder` | `true` | 开启整句增量缓存，局部改音只重渲改动区段 |
-| `processing.transient_restore` | `true` | 配合三路 `melos-hnsep.onnx` 还原无声清塞音（`p/t/k`）瞬态爆发 |
+| `processing.neural_sustain_coart` | `true` | 开启 AI 长音呼吸感与连音过渡优化（设为 `false` 切回老式循环/拉伸） |
+| `processing.neural_pitch_formant` | `true` | 开启新版 `g` 声线调整与护齿音（设为 `false` 切回传统线性 `g` 变调） |
+| `processing.neural_style_adapter` | `true` | 开启新版唱法（`Ht`/`Ho`/`Hr`）与怒音（`HG`）控制（设为 `false` 切回旧版经典物理算法） |
+| `processing.coart_morph` | `true` | 开启字与字交界处元音平滑过渡（自动保护字头辅音与齿音） |
+| `processing.intra_vb_anchor` | `true` | 多音阶声库跨音高变调时自动参考原声库音色，减少断层感 |
+| `processing.incremental_vocoder` | `true` | 开启整句缓存与局部重算，没改内容秒出、改单个音符只算改动附近 |
+| `processing.transient_restore` | `true` | 配合新版 `melos-hnsep.onnx` 保住 `p/t/k` 开头爆破音的清晰度 |
 | `processing.peak_limit` | `1.0` | 防爆音最大电平上限（`0.0`–`1.0`） |
+
+### 更喜欢旧版效果？按需切回经典算法
+
+如果您更习惯旧版 `hifisampler` 或 `Melos v0.2` 的经典听感，无需降级版本——在 `melos-server.yaml` 的 `processing` 下把对应选项改为 `false` 即可逐项切回旧版算法（修改后重启服务端生效）：
+
+| 想切回的旧版效果 | 在 `melos-server.yaml` 中设置 | 切回后的实际行为 |
+| :--- | :--- | :--- |
+| **传统 `g` 声线变调** | `neural_pitch_formant: false` | 切回传统线性 `g` 变调（与旧版 `hifisampler` 一致） |
+| **传统 `Ht` / `Ho` / `Hr` / `HG`** | `neural_style_adapter: false` | 切回传统物理张力、共振峰与经典方波怒音（注：`Hd` 动态表情依赖该模型，关闭时同步停用） |
+| **传统长音循环** | `neural_sustain_coart: false` | 切回传统 `loop_mode` 循环（也可保持开启，只对个别音符加 `He` 旗标切回） |
+| **关闭 `v0.6` 新增听感微调** | `coart_morph: false`<br>`intra_vb_anchor: false`<br>`transient_restore: false` | 关闭字间元音过渡、跨音高音色参考与爆破音还原 |
+| **换回旧版 59 MB 气声分离模型** | `model.hnsep_model_path: "./hnsep/vr/model.onnx"` | 放回旧版模型后自动按原双路方式分离（设为 `""` 可完全关闭气声分离） |
+| **传统单音合成（不用整句合成）** | OpenUtau 拼接器改选 `convergence` / `simple` | `melos.exe` 自动回退为逐音合成 |
 
 ### 服务端状态与诊断接口
 
-`melos-server` 默认监听 `http://127.0.0.1:8574`（可通过 `--port` 参数、`MELOS_PORT` 或 `melos-server.yaml` 修改，默认与 `hifisampler` 完全隔离端口、配置、缓存与 `~/.melos/server.json` 信标以便无感并存）：
+`melos-server` 默认监听 `http://127.0.0.1:8574`（可通过 `--port` 参数、`MELOS_PORT` 或 `melos-server.yaml` 修改，默认与 `hifisampler` 完全隔离端口、配置、缓存与 `~/.melos/server.json` 信标，可同机共存互不干扰）：
 - `GET /health`：返回服务就绪状态、在途任务数与运行时间
 - `GET /stats`：返回总请求数、特征缓存/HN-SEP 缓存命中率、P95 延迟及各阶段耗时分布（特征提取 / 声码器推理 / 后处理）
 
@@ -170,7 +183,7 @@
   - 范围: `-100` 到 `100` | 默认: `0`
 - **HG:** 怒音 / 嘶吼效果（Growl）。
   - 范围: `0` 到 `100` | 默认: `0`
-- **Hd:** 帧级动态表情耦合（随音量包络与音高动态平滑联动调制每帧的 `Ht` 声门张力、`Hr` 明亮度与反向 `Hb` 气声）。
+- **Hd:** 动态强弱表情（随音量和音高起伏自动联动：唱得响亮时更有力更亮，轻声时自动变柔和，减少手动逐字画曲线）。
   - 范围: `-100` 到 `100` | 默认: `0`
 - **P (`norm`):** 音符响度标准化强度（目标 -16 LUFS，需 `wave_norm: true`）。
   - 范围: `0` 到 `100` | OpenUtau 表情默认: `86`（CLI 缺省默认 `100`）
