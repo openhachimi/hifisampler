@@ -1674,6 +1674,7 @@ impl StyleAdapterSession {
 
 struct PitchFormantTables {
     freqs_hz: [f32; 128],
+    df_hz: [f32; 128],
     tract_base: [f32; 128],
 }
 
@@ -1701,6 +1702,7 @@ fn pitch_formant_tables() -> &'static PitchFormantTables {
         let m_lo = hz_to_mel(40.0);
         let m_hi = hz_to_mel(16000.0);
         let mut freqs_hz = [0.0_f32; 128];
+        let mut df_hz = [0.0_f32; 128];
         let mut tract_base = [0.0_f32; 128];
         for i in 0..128 {
             let frac = (i + 1) as f64 / 129.0;
@@ -1713,8 +1715,18 @@ fn pitch_formant_tables() -> &'static PitchFormantTables {
             let hi_taper = 1.0 / (1.0 + ((f - 4400.0) / 350.0).exp());
             tract_base[i] = (1.0 + f2_boost) * hi_taper;
         }
+        for i in 0..128 {
+            df_hz[i] = if i == 0 {
+                (freqs_hz[1] - freqs_hz[0]).max(1.0)
+            } else if i == 127 {
+                (freqs_hz[127] - freqs_hz[126]).max(1.0)
+            } else {
+                (0.5 * (freqs_hz[i + 1] - freqs_hz[i - 1])).max(1.0)
+            };
+        }
         PitchFormantTables {
             freqs_hz,
+            df_hz,
             tract_base,
         }
     })
@@ -1722,14 +1734,19 @@ fn pitch_formant_tables() -> &'static PitchFormantTables {
 
 /// Applies F0-locked, sibilant-safe nonlinear Fant/Hillenbrand vocal-tract formant warping in Mel
 /// domain (`gender_ctrl` in `[-1, 1]`, matching UTAU `g / 100.0`):
-/// - Below `~1 kHz` (`m < 22`), warps only the smooth F1 envelope while keeping `f0_target`-locked
-///   harmonic comb fine structure stationary;
-/// - Across `1.0–4.5 kHz` (`F2..F4`), applies sharp bounded Catmull-Rom cubic warping;
+/// - Separates the broad vocal-tract formant envelope (`col_env`) from the `k * F0` harmonic comb
+///   fine structure (`col_fine = col_orig - col_env`) across **all 128 Mel bins** using an
+///   F0-adaptive Gaussian smoother (`sigma(m, F0) = clamp(0.58 * F0 / df(m), 2.2, 4.2)` bins).
+/// - Warps **only** `col_env` with bounded Catmull-Rom cubic interpolation (`col_out = col_orig +
+///   vg * (warped_env - col_env)`), keeping harmonic peaks locked to `k * f0_target` across
+///   `1.0–4.5 kHz` (`F2..F4`) so `PC-NSF-HiFiGAN` never suffers harmonic-comb mismatch hoarseness
+///   on high-register vocals (`F0 = 350–800 Hz`).
 /// - Above `5.2 kHz` and on unvoiced/high-band fricative frames (`s/sh/ch/z/f/t`), preserves exact
 ///   sibilant crispness with zero lisping or hiss amplification.
 fn apply_nonlinear_sibilant_safe_formant_warp(
     mel: &mut Array2<f32>,
     f0_tgt: &[f32],
+    f0_src: &[f32],
     gender_ctrl: &[f32],
 ) {
     let (n_mels, frames) = mel.dim();
@@ -1738,6 +1755,7 @@ fn apply_nonlinear_sibilant_safe_formant_warp(
     }
     let tables = pitch_formant_tables();
     let freqs = &tables.freqs_hz;
+    let df_hz = &tables.df_hz;
     let tract_base = &tables.tract_base;
 
     // 1. Compute voiced vowel gate (suppresses warping on unvoiced consonants & voiced fricatives)
@@ -1780,12 +1798,11 @@ fn apply_nonlinear_sibilant_safe_formant_warp(
         vowel_gate[t] = (acc / wsum).clamp(0.0, 1.0);
     }
 
-    // 2. Per-frame F0-locked nonlinear Catmull-Rom formant warp
+    // 2. Per-frame source-filter F0-locked nonlinear Catmull-Rom formant-envelope warp
     let mut col_orig = [0.0_f32; 128];
-    let mut col_src = [0.0_f32; 128];
-    let mut col_fine = [0.0_f32; 128];
+    let mut col_env = [0.0_f32; 128];
     let mut col_out = [0.0_f32; 128];
-    const LOW_K: [f32; 5] = [0.12, 0.22, 0.32, 0.22, 0.12];
+    const ENV_RADIUS: isize = 8;
 
     for t in 0..frames {
         let vg = vowel_gate[t];
@@ -1794,26 +1811,37 @@ fn apply_nonlinear_sibilant_safe_formant_warp(
         }
         let g_t = gender_ctrl[t].clamp(-1.0, 1.0);
         let f0_t = f0_tgt[t].clamp(45.0, 1200.0);
+        let f0_comb = f0_t.max(f0_src[t].clamp(0.0, 1200.0));
         let f0_slope = (0.25 * f0_t).max(35.0);
 
         for m in 0..128 {
             col_orig[m] = mel[[m, t]];
         }
-        // Separate smooth F1 envelope from narrow harmonic comb ONLY below ~1 kHz (m < 24)
+
+        // Extract broad vocal-tract formant envelope across ALL 128 bins using an F0-adaptive
+        // Gaussian whose width tracks local harmonic spacing `F0 / df(m)`. This removes narrow
+        // `k * F0` harmonic ripples from `col_env` so warping `col_env` shifts formants (F1..F4)
+        // cleanly while leaving the harmonic comb (`col_orig - col_env`) 100% locked to `f0_t`.
         for m in 0..128 {
-            if m < 24 {
-                let mut env = 0.0_f32;
-                for (ki, &kw) in LOW_K.iter().enumerate() {
-                    let idx = (m as isize + ki as isize - 2).clamp(0, 127) as usize;
-                    env += kw * col_orig[idx];
-                }
-                let sharp_blend = ((m as f32 - 18.0) / 6.0).clamp(0.0, 1.0);
-                col_src[m] = env * (1.0 - sharp_blend) + col_orig[m] * sharp_blend;
-                col_fine[m] = (col_orig[m] - env) * (1.0 - sharp_blend);
-            } else {
-                col_src[m] = col_orig[m];
-                col_fine[m] = 0.0;
+            if col_orig[m] <= -19.8 {
+                col_env[m] = col_orig[m];
+                continue;
             }
+            let sigma = (0.58 * f0_comb / df_hz[m]).clamp(2.2, 4.2);
+            let inv_2s2 = 0.5 / (sigma * sigma);
+            let mut sum = 0.0_f32;
+            let mut wsum = 0.0_f32;
+            for d in -ENV_RADIUS..=ENV_RADIUS {
+                let idx = (m as isize + d).clamp(0, 127) as usize;
+                let v = col_orig[idx];
+                if v <= -19.8 {
+                    continue;
+                }
+                let w = (-((d * d) as f32) * inv_2s2).exp();
+                sum += w * v;
+                wsum += w;
+            }
+            col_env[m] = if wsum > 1e-6 { sum / wsum } else { col_orig[m] };
         }
 
         for m in 0..128 {
@@ -1824,10 +1852,9 @@ fn apply_nonlinear_sibilant_safe_formant_warp(
             let f_m = freqs[m];
             let f0_guard = 0.20 + 0.80 / (1.0 + (-((f_m - 1.25 * f0_t) / f0_slope)).exp());
             let w_m = f0_guard * tract_base[m];
-            // Combined with `melos-pitch-formant.onnx`'s neural residual (~0.05..0.08 oct/unit),
-            // `0.45 * g_t` matches UTAU's `-g * 0.06` semitone scale across F1..F3 while keeping
-            // sibilants & air pinned!
-            let scale_m = 2.0_f32.powf(0.45 * g_t * w_m);
+            // Combined with `melos-pitch-formant.onnx`'s neural residual, `0.48 * g_t` matches
+            // UTAU's `-g * 0.06` formant shift across F1..F3 while keeping harmonics & sibilants pinned!
+            let scale_m = 2.0_f32.powf(0.48 * g_t * w_m);
             let src_hz = (f_m * scale_m).clamp(freqs[0], freqs[127]);
 
             let q = match freqs.binary_search_by(|v| v.total_cmp(&src_hz)) {
@@ -1846,7 +1873,7 @@ fn apply_nonlinear_sibilant_safe_formant_warp(
             let i0 = i1.saturating_sub(1);
             let i2 = (i1 + 1).min(127);
             let i3 = (i1 + 2).min(127);
-            let (p0, p1, p2, p3) = (col_src[i0], col_src[i1], col_src[i2], col_src[i3]);
+            let (p0, p1, p2, p3) = (col_env[i0], col_env[i1], col_env[i2], col_env[i3]);
             let t2 = frac * frac;
             let t3 = t2 * frac;
             let cubic = 0.5
@@ -1854,8 +1881,10 @@ fn apply_nonlinear_sibilant_safe_formant_warp(
                     + (-p0 + p2) * frac
                     + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
                     + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
-            let warped = cubic.clamp(p1.min(p2) - 0.15, p1.max(p2) + 0.15) + col_fine[m];
-            col_out[m] = (col_orig[m] + vg * (warped - col_orig[m])).clamp(MEL_FLOOR_LN, 2.6);
+            let warped_env = cubic.clamp(p1.min(p2) - 0.15, p1.max(p2) + 0.15);
+            // Pure smooth vocal-tract transfer delta: preserves 100% of `col_orig - col_env` comb!
+            let delta_env = warped_env - col_env[m];
+            col_out[m] = (col_orig[m] + vg * delta_env).clamp(MEL_FLOOR_LN, 2.6);
         }
 
         for m in 0..128 {
@@ -2129,7 +2158,7 @@ impl PitchFormantSession {
             out
         };
 
-        apply_nonlinear_sibilant_safe_formant_warp(&mut mel_out, f0_target, gender_ctrl);
+        apply_nonlinear_sibilant_safe_formant_warp(&mut mel_out, f0_target, &f0_src, gender_ctrl);
         apply_pitch_formant_equal_loudness(mel_in, &mut mel_out, f0_target, gender_ctrl, &f0_src);
         Ok(mel_out)
     }
@@ -2156,5 +2185,60 @@ impl PitchFormantSession {
 
     pub fn model_path(&self) -> &Path {
         self.inner.model_path()
+    }
+}
+
+#[cfg(test)]
+mod pitch_formant_warp_tests {
+    use super::*;
+
+    #[test]
+    fn high_f0_formant_warp_preserves_harmonic_comb_alignment() {
+        let tables = pitch_formant_tables();
+        let f0 = 550.0_f32;
+        let frames = 16;
+        let mut mel = Array2::<f32>::from_elem((128, frames), -9.0);
+        // Build a synthetic soprano vocal frame: broad F1/F2 formants + sharp k*F0 harmonic comb
+        // across 1.0–4.5 kHz (where old raw-Mel warping caused hoarse comb-valley mismatch).
+        for (m, &f) in tables.freqs_hz.iter().enumerate() {
+            let f1 = 4.5 * (-0.5 * ((m as f32 - 18.0) / 3.8).powi(2)).exp();
+            let f2 = 4.2 * (-0.5 * ((m as f32 - 48.0) / 4.8).powi(2)).exp();
+            let sib = 1.5 * (-0.5 * ((m as f32 - 108.0) / 4.0).powi(2)).exp();
+            let nearest_k = (f / f0).round().max(1.0);
+            let comb = 2.0 * (-0.5 * ((f - nearest_k * f0) / (0.14 * f0)).powi(2)).exp();
+            mel.row_mut(m).fill(-9.0 + f1 + f2 + sib + comb);
+        }
+
+        let mut warped = mel.clone();
+        let f0_vec = vec![f0; frames];
+        let g_neg = vec![-0.35_f32; frames];
+        apply_nonlinear_sibilant_safe_formant_warp(&mut warped, &f0_vec, &f0_vec, &g_neg);
+
+        // 1. Harmonic comb peaks at 3*F0 (1650 Hz) and 4*F0 (2200 Hz) must stay pinned at their exact
+        //    harmonic bins rather than shifting sideways into inter-harmonic valleys!
+        for k in [3_usize, 4, 5] {
+            let target_hz = (k as f32) * f0;
+            let m_peak = (0..128)
+                .min_by(|&a, &b| {
+                    (tables.freqs_hz[a] - target_hz)
+                        .abs()
+                        .total_cmp(&(tables.freqs_hz[b] - target_hz).abs())
+                })
+                .unwrap();
+            let local_max = (m_peak.saturating_sub(2)..=(m_peak + 2).min(127))
+                .max_by(|&a, &b| warped[[a, 8]].total_cmp(&warped[[b, 8]]))
+                .unwrap();
+            assert!(
+                local_max.abs_diff(m_peak) <= 1,
+                "Harmonic k={k} ({target_hz} Hz, bin {m_peak}) drifted to bin {local_max} under g=-35"
+            );
+        }
+
+        // 2. High-band sibilant (>5.5 kHz, bin 108) must remain tightly protected (<0.05 ln-Mel drift)
+        let sib_diff = (warped[[108, 8]] - mel[[108, 8]]).abs();
+        assert!(
+            sib_diff < 0.05,
+            "Sibilant bin 108 drifted by {sib_diff:.4} under g=-35"
+        );
     }
 }
