@@ -434,6 +434,7 @@ def assert_clean_archive(archive_path: Path, meta: dict[str, object], expect_mod
         "melos/hnsep/LICENSE.aerosep",
         "melos/neural/melos-hnsep.onnx",
         "melos/neural/fchnsep_lynx1d_d256.onnx",
+        "melos/neural/aerosep_48k.onnx",
         "melos/neural/melos-sustain-coart.onnx",
         "melos/neural/melos-pitch-formant.onnx",
         "melos/neural/melos-style-adapter.onnx",
@@ -518,6 +519,7 @@ def build_archives(
             for neural_name in (
                 "melos-hnsep.onnx",
                 "fchnsep_lynx1d_d256.onnx",
+                "aerosep_48k.onnx",
                 "melos-sustain-coart.onnx",
                 "melos-pitch-formant.onnx",
                 "melos-style-adapter.onnx",

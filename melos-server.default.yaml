@@ -8,7 +8,7 @@ model:
   # Harmonic / breath separation model preset:
   #   "melos"   - Default 3-way separator (Apache-2.0, harmonic + breath + plosive transient)
   #   "fchnsep" - Lightweight ultra-fast 2-way separator (FCHnsep Lynx1D d256, ~20x faster on CPU)
-  #   "aerosep" - Balanced 48 kHz 2-way separator (auto-loads neural/aerosep_48k.onnx or .aspm if installed)
+  #   "aerosep" - Balanced 48 kHz 2-way separator (bundled neural/aerosep_48k.onnx; also supports .aspm)
   #   "vr"      - Legacy CascadedNet (hnsep/vr/model.onnx)
   #   "off"     - Disable HN-SEP separation
   #   "custom"  - Load explicit hnsep_model_path below (.onnx or .aspm)

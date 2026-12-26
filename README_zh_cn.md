@@ -27,7 +27,7 @@
 
 1. **四个自训练轻量化 AI 模型（全部 Apache-2.0 开源）**：
    从 `v0.4.0` 起步并在 **`v0.6.0`** 扩充至 **4 个自有版权轻量化 ONNX 模型**（基于真人歌声训练，随整合包内置，**全部可以按需单独开关或切回旧版经典算法**）：
-   - **`melos-hnsep.onnx`（默认，9.96 MB）与可选气声分离模型（`v0.6.1` 新增）**：默认自带 Apache-2.0 三路分离模型（兼顾 `p / t / k` 开头爆破音保护 `processing.transient_restore`）；同时支持在 `melos-server.yaml` 中通过 `model.hnsep_model` 一键切换为轻量极速的 **`fchnsep`**（已随包内置，CPU 提速约 20×）、48 kHz 均衡模型 **`aerosep`**（支持 `.onnx` 与纯 Rust `.aspm` 权重，需自行从上游下载放入 `neural/`）或旧版 **`vr`**，各模型缓存自动隔离。
+   - **`melos-hnsep.onnx`（默认，9.96 MB）与可选气声分离模型（`v0.6.1` 新增）**：默认自带 Apache-2.0 三路分离模型（兼顾 `p / t / k` 开头爆破音保护 `processing.transient_restore`）；同时在 AIO 整合包内一并内置轻量极速的 **`fchnsep`**（CPU 端到端提速约 20×）与 48 kHz 均衡模型 **`aerosep`**（`aerosep_48k.onnx`，亦兼容手动放入纯 Rust `.aspm` 权重），可在 `melos-server.yaml` 中通过 `model.hnsep_model` 一键切换，各模型缓存自动隔离。
    - **`melos-sustain-coart.onnx`**：为 8～15 秒长音补全自然气息起伏，音准稳、音量稳，告别老式机械循环的抽吸感。
    - **`melos-pitch-formant.onnx`**：大跨度变调和调整 `g` 声线时让高音更圆润自然，同时保住 `s / sh / ch / t / f` 齿音不发糊。
    - **`melos-style-adapter.onnx`**：按真人发声规律调节 `Ht`（力度张力）、`Ho`（开口度）、`Hr`（明亮度）与 `HG`（怒音），并支持 **`Hd` 动态强弱表情**（声音越大音越高越有力，轻声自动柔和）与连音平滑过渡。
@@ -111,13 +111,13 @@
    - `hifi_bench`（/ `hifi_bench.exe`）：延迟、吞吐、声学等价性与整句连续性基准套件
 2. 在引擎根目录放置 ONNX Runtime 动态库（Windows 下为支持 DirectML 的 `onnxruntime.dll`，或通过 `ORT_DYLIB_PATH` 指定）以及模型权重：
    - 声码器模型：`pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx`（上游获取：[openvpi/vocoders Releases](https://github.com/openvpi/vocoders/releases)）
-   - Melos 自研神经模型（可从 `v0.6.1` AIO Release 的 `neural/` 目录提取或使用 `melos_neural/` 脚本自行训练导出；缺失时服务端会自动回退到基础路径）：
+   - Melos 自研与内置神经模型（均已随 `v0.6.1` AIO Release 的 `neural/` 目录内置，缺失时服务端会自动回退到基础路径）：
      - `neural/melos-hnsep.onnx`（默认三路谐波 / 气声 / 爆破音分离模型）
-     - `neural/fchnsep_lynx1d_d256.onnx`（轻量极速双路气声分离模型，经作者许可内置，可在 `melos-server.yaml` 中将 `model.hnsep_model` 设为 `"fchnsep"` 启用）
+     - `neural/fchnsep_lynx1d_d256.onnx`（轻量极速双路气声分离模型，经作者许可内置，设 `model.hnsep_model: "fchnsep"` 启用）
+     - `neural/aerosep_48k.onnx`（48 kHz 均衡双路气声分离模型，随非商用 AIO 内置，设 `model.hnsep_model: "aerosep"` 启用；亦可自行放入 [KCKT0112/AeroSep Releases](https://github.com/KCKT0112/AeroSep/releases) 的纯 Rust `.aspm` 权重）
      - `neural/melos-sustain-coart.onnx`
      - `neural/melos-pitch-formant.onnx`
      - `neural/melos-style-adapter.onnx`
-   - 可选外部平衡型气声分离模型（`AeroSep 48 kHz`，AIO 不内置权重）：从 [KCKT0112/AeroSep Releases](https://github.com/KCKT0112/AeroSep/releases) 下载 `aerosep_48k.onnx` 或纯 Rust 权重 `aerosep_48k_fp16.aspm` / `aerosep_48k_q8.aspm` 放入 `neural/` 目录，并在 `melos-server.yaml` 中设置 `model.hnsep_model: "aerosep"` 即可启用（支持自动重采样与独立缓存隔离）。
 3. 复制 `melos-server.default.yaml` 为 `melos-server.yaml` 并确认 `model_type: "onnx"` 与模型路径正确后，运行一次服务端注册并接入 OpenUtau（Linux / macOS 将 `melos` 与 [`rust/melos.yaml`](rust/melos.yaml) 放入 `~/.local/share/OpenUtau/Resamplers/`，`melos-wavtool` 放入 `~/.local/share/OpenUtau/Wavtools/`）：
    ```powershell
    .\melos-server.exe --register-only
@@ -220,9 +220,9 @@ _注：为避免与传统 UTAU 重采样器同名但定义不同的 `B`、`V` �
      4. 若对权重做过微调或修改，需附加修改说明（本整合包保持原版官方权重未作参数调整）。
    - `rust/crates/hifi_onnx/src/aerosep/` 中的 AeroSep 48 kHz 推理适配代码改编自 [`KCKT0112/AeroSep`](https://github.com/KCKT0112/AeroSep)，遵循 **[MIT License](hnsep/LICENSE.aerosep)**（Copyright (c) 2026 AeroSep Contributors）。
    - `neural/fchnsep_lynx1d_d256.onnx` 轻量气声分离模型经原作者许可随 `v0.6.1+` AIO 分发，附带 **[MIT License](hnsep/LICENSE.fchnsep)**。
-3. **可选外部气声分离权重（AIO 不内置）**
-   - **AeroSep 48 kHz 权重**（`aerosep_48k.onnx` / `.aspm`）：上游声明受 GTSinger 语料非商用研究协议约束，故 Melos AIO 不内置该权重；用户可自行从 [`KCKT0112/AeroSep Releases`](https://github.com/KCKT0112/AeroSep/releases) 下载放入 `neural/` 并遵守上游协议。
-   - **旧版 `hnsep` 权重**：若用户手动从 [`yxlllc/vocal-remover` Release `hnsep_240512`](https://github.com/yxlllc/vocal-remover/releases/tag/hnsep_240512) 获取并放置旧版 `hnsep/vr/model.onnx`，请自行遵守上游非商业与再分发约束。
+3. **内置与可选第三方气声分离权重协议说明**
+   - **`AeroSep 48 kHz` 权重（`neural/aerosep_48k.onnx`，随非商用 AIO 内置）**：源自 [`KCKT0112/AeroSep`](https://github.com/KCKT0112/AeroSep)，其预训练权重受上游 **GTSinger 语料非商用研究协议（Non-Commercial Only）** 约束；纯 Apache-2.0 的 `*-bins-only.*` 程序包不含任何第三方权重。
+   - **旧版 `hnsep` 权重（AIO 不再内置）**：若用户手动从 [`yxlllc/vocal-remover` Release `hnsep_240512`](https://github.com/yxlllc/vocal-remover/releases/tag/hnsep_240512) 获取并放置旧版 `hnsep/vr/model.onnx`，请自行遵守上游非商业与再分发约束。
 
 ---
 

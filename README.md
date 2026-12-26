@@ -27,7 +27,7 @@ Traditional UTAU / OpenUtau resamplers render every note one by one and then ove
 
 1. **Four Compact Self-Trained AI Models (All Apache-2.0)**:
    Starting from `v0.4.0` and expanded in **`v0.6.0`**, Melos bundles **four lightweight ONNX models** trained on real singing recordings under Apache-2.0 — **every model can be toggled off independently to return to classic DSP**:
-   - **`melos-hnsep.onnx` (Default, 9.96 MB) & Selectable Breath Separators (New in `v0.6.1`)**: Ships Apache-2.0 3-way `melos-hnsep.onnx` by default (preserving crisp `p/t/k` plosives via `processing.transient_restore`), and adds a `model.hnsep_model` selector in `melos-server.yaml` to switch cleanly to ultra-fast lightweight **`fchnsep`** (bundled in AIO, ~20× faster on CPU), balanced 48 kHz **`aerosep`** (supports both `.onnx` and zero-DLL Pure-Rust `.aspm` when downloaded from upstream into `neural/`), or legacy **`vr`** — with automatic per-model disk cache isolation.
+   - **`melos-hnsep.onnx` (Default, 9.96 MB) & Selectable Breath Separators (New in `v0.6.1`)**: Ships Apache-2.0 3-way `melos-hnsep.onnx` by default (preserving crisp `p/t/k` plosives via `processing.transient_restore`), and bundles both ultra-fast lightweight **`fchnsep`** (~20× faster end-to-end on CPU) and balanced 48 kHz **`aerosep`** (`aerosep_48k.onnx`; also supports Pure-Rust `.aspm` weights) right inside the Non-Commercial AIO archive — switch cleanly via `model.hnsep_model` in `melos-server.yaml` with automatic per-model cache isolation.
    - **`melos-sustain-coart.onnx`**: Adds natural subtle breath evolution during 8–15s holds with steady pitch and volume, replacing mechanical loop pumping.
    - **`melos-pitch-formant.onnx`**: Keeps wide pitch shifts fuller and protects crisp `s/sh/ch/t/f` consonants when shifting `g`.
    - **`melos-style-adapter.onnx`**: Shapes `Ht` (tension), `Ho` (openness), `Hr` (brightness), and `HG` (growl) with balanced loudness, plus **`Hd` dynamic expression** (louder/higher notes automatically gain presence while quiet phrases soften smoothly).
@@ -111,13 +111,13 @@ No Rust toolchain, Python installation, or manual dependency/model setup require
    - `hifi_bench` (`/ .exe`): Latency, throughput, audio equivalence, and phrase continuity benchmark suite
 2. Place the ONNX Runtime shared library (`onnxruntime.dll` with DirectML support on Windows, or configure `ORT_DYLIB_PATH`) and model weights in the engine root folder:
    - Vocoder: `pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx` (upstream: [openvpi/vocoders Releases](https://github.com/openvpi/vocoders/releases))
-   - Melos Neural Models (extract `neural/` from any `v0.6.1` AIO release archive or train/export with `melos_neural/`; degrades cleanly when omitted):
+   - Melos & Bundled Neural Models (included under `neural/` in `v0.6.1` AIO archives; degrades cleanly when omitted):
      - `neural/melos-hnsep.onnx` (default 3-way harmonic / breath / plosive-transient separator)
      - `neural/fchnsep_lynx1d_d256.onnx` (ultra-fast lightweight 2-way breath separator, bundled with author permission; enable via `model.hnsep_model: "fchnsep"`)
+     - `neural/aerosep_48k.onnx` (balanced 48 kHz 2-way breath separator, bundled in Non-Commercial AIO; enable via `model.hnsep_model: "aerosep"`, or drop in Pure-Rust `.aspm` weights from [KCKT0112/AeroSep Releases](https://github.com/KCKT0112/AeroSep/releases))
      - `neural/melos-sustain-coart.onnx`
      - `neural/melos-pitch-formant.onnx`
      - `neural/melos-style-adapter.onnx`
-   - Optional External Balanced Separator (`AeroSep 48 kHz`, weights not bundled in AIO): download `aerosep_48k.onnx` or pure-Rust `aerosep_48k_fp16.aspm` / `aerosep_48k_q8.aspm` from [KCKT0112/AeroSep Releases](https://github.com/KCKT0112/AeroSep/releases), place it under `neural/`, and set `model.hnsep_model: "aerosep"` in `melos-server.yaml` (automatic 44.1 ↔ 48 kHz resampling and isolated disk caches included).
 3. Copy `melos-server.default.yaml` to `melos-server.yaml` (`model_type: "onnx"`), register the server once, and place the client binaries in OpenUtau (`~/.local/share/OpenUtau/Resamplers/` and `Wavtools/` on Linux / macOS alongside [`rust/melos.yaml`](rust/melos.yaml)):
    ```powershell
    .\melos-server.exe --register-only
@@ -220,9 +220,9 @@ _Note: `B` and `V` were named `Hb` and `Hv` to avoid collisions with standard UT
      4. Document any modifications if weights are ever altered (the AIO ships the original OpenVPI weights with no parameter changes).
    - AeroSep 48 kHz inference adapter code under `rust/crates/hifi_onnx/src/aerosep/` is adapted from [`KCKT0112/AeroSep`](https://github.com/KCKT0112/AeroSep) under the **[MIT License](hnsep/LICENSE.aerosep)** (`Copyright (c) 2026 AeroSep Contributors`).
    - `neural/fchnsep_lynx1d_d256.onnx` lightweight breath separator is bundled in `v0.6.1+` AIO releases with author permission under the **[MIT License](hnsep/LICENSE.fchnsep)**.
-3. **Optional External Breath Separator Weights (Not Bundled in AIO)**
-   - **AeroSep 48 kHz Weights** (`aerosep_48k.onnx` / `.aspm`): Upstream weights are subject to the non-commercial research terms of the GTSinger corpus and are not bundled in Melos AIO archives. Users may download them directly from [`KCKT0112/AeroSep Releases`](https://github.com/KCKT0112/AeroSep/releases) into `neural/` under upstream terms.
-   - **Legacy `hnsep` Weights**: Users who manually supply legacy `hnsep/vr/model.onnx` from [`yxlllc/vocal-remover` Release `hnsep_240512`](https://github.com/yxlllc/vocal-remover/releases/tag/hnsep_240512) remain responsible for complying with upstream non-commercial/redistribution constraints.
+3. **Bundled & Optional Third-Party Breath Separator Weights**
+   - **`AeroSep 48 kHz` Weights (`neural/aerosep_48k.onnx`, bundled in Non-Commercial AIO)**: From [`KCKT0112/AeroSep`](https://github.com/KCKT0112/AeroSep), subject to the **Non-Commercial research terms of the GTSinger corpus**. Pure Apache-2.0 `*-bins-only.*` archives contain no third-party weights.
+   - **Legacy `hnsep` Weights (Not Bundled in AIO)**: Users who manually supply legacy `hnsep/vr/model.onnx` from [`yxlllc/vocal-remover` Release `hnsep_240512`](https://github.com/yxlllc/vocal-remover/releases/tag/hnsep_240512) remain responsible for complying with upstream non-commercial/redistribution constraints.
 
 ---
 
