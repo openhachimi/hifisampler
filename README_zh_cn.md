@@ -147,9 +147,33 @@
 | `processing.transient_restore` | `true` | 配合新版 `melos-hnsep.onnx` 保住 `p/t/k` 开头爆破音的清晰度 |
 | `processing.peak_limit` | `1.0` | 防爆音最大电平上限（`0.0`–`1.0`） |
 
-### 更喜欢旧版效果？按需切回经典算法
+### 切换气声分离模型与新旧版参数
 
-如果您更习惯旧版 `hifisampler` 或 `Melos v0.2` 的经典听感，无需降级版本——在 `melos-server.yaml` 的 `processing` 下把对应选项改为 `false` 即可逐项切回旧版算法（修改后重启服务端生效）：
+#### 1. 切换气声分离模型（`v0.6.1` 新增）
+
+`v0.6.1` 整合包已默认内置 **`fchnsep`、`aerosep`、`melos`** 三个气声分离模型，按以下三步即可切换：
+
+1. 打开 Melos 目录下的 `melos-server.yaml`（如果还没有该文件，先运行一次 `melos-start.bat` / `melos-start.sh`，或复制 `melos-server.default.yaml` 并改名为 `melos-server.yaml`）。
+2. 在 `model:` 下修改 `hnsep_model` 字段（无需手写文件路径）：
+   ```yaml
+   model:
+     hnsep_model: "aerosep" # 可选: "fchnsep" | "aerosep" | "melos" | "vr" | "off" | "custom"
+   ```
+3. 保存后重启 `melos-server` 即可生效。各模型的磁盘分离缓存与特征缓存会自动隔离，**切换后无需手动删缓存**。
+
+> **其他预设说明**：`"vr"` 可加载手动放入的旧版 `hnsep/vr/model.onnx`；`"off"` 关闭气声分离；`"custom"` 加载 `model.hnsep_model_path` 指定的自定义 `.onnx` 或 `.aspm` 文件（旧配置文件仅填写 `hnsep_model_path` 仍完全兼容）。
+
+**气声分离模型三级规划与当前建议：**
+
+| 分级定位 | 配置值 | 内置权重 | 特点说明 | 当前状态 |
+| :--- | :--- | :--- | :--- | :--- |
+| **轻量极速** | `"fchnsep"` | `neural/fchnsep_lynx1d_d256.onnx` | 速度最快（CPU 端到端提速约 20×），清气声与齿音分离干脆；极低男声段略弱，不含第 3 路爆破音轨 | 已内置，立即可用 |
+| **均衡模型** | `"aerosep"` | `neural/aerosep_48k.onnx`（也支持 `.aspm`） | 速度与质量均衡，在低男声、高音及极轻音量下都有稳定的高分离精度 | **已内置，目前追求更高分离质量推荐先切此项** |
+| **最高质量（规划）** | `"melos"`（当前默认） | `neural/melos-hnsep.onnx` | Apache-2.0 三路模型（自带 `p/t/k` 爆破音保护 `transient_restore`），后续定位为**质量优先型**模型——目标在可接受速度下做到分离效果强于 AeroSep | **新版权重（`v0.6.2` 计划）正在训练准备中**，现阶段如需更强气声分离效果可先使用 `"aerosep"` |
+
+#### 2. 更喜欢旧版效果？按需切回经典参数
+
+如果您更习惯旧版 `hifisampler` 或 `Melos v0.2` 的经典听感，无需降级版本——在 `melos-server.yaml` 的 `processing:` 下把对应选项改为 `false` 并重启服务端即可逐项切回：
 
 | 想切回的旧版效果 | 在 `melos-server.yaml` 中设置 | 切回后的实际行为 |
 | :--- | :--- | :--- |
@@ -157,7 +181,6 @@
 | **传统 `Ht` / `Ho` / `Hr` / `HG`** | `neural_style_adapter: false` | 切回传统物理张力、共振峰与经典方波怒音（注：`Hd` 动态表情依赖该模型，关闭时同步停用） |
 | **传统长音循环** | `neural_sustain_coart: false` | 切回传统 `loop_mode` 循环（也可保持开启，只对个别音符加 `He` 旗标切回） |
 | **关闭 `v0.6` 新增听感微调** | `coart_morph: false`<br>`intra_vb_anchor: false`<br>`transient_restore: false` | 关闭字间元音过渡、跨音高音色参考与爆破音还原 |
-| **切换轻量极速 / 均衡 / 旧版气声分离** | `model.hnsep_model: "fchnsep"` / `"aerosep"` / `"vr"` / `"off"` | 支持一键切换不同气声分离模型，且缓存自动按模型隔离（旧配置仅写 `model.hnsep_model_path` 仍完全兼容） |
 | **传统单音合成（不用整句合成）** | OpenUtau 拼接器改选 `convergence` / `simple` | `melos.exe` 自动回退为逐音合成 |
 
 ### 服务端状态与诊断接口

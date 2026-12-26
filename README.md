@@ -147,7 +147,31 @@ No Rust toolchain, Python installation, or manual dependency/model setup require
 | `processing.transient_restore` | `true` | Preserves crisp `p/t/k` plosive consonant bursts with `melos-hnsep.onnx` |
 | `processing.peak_limit` | `1.0` | Maximum output waveform peak ceiling (`0.0`–`1.0`) |
 
-### Prefer the Classic Sound? Switching Back to Legacy Modes
+### Switching Breath-Separation Models & Legacy Parameters
+
+#### 1. How to Switch Breath-Separation Models (New in `v0.6.1`)
+
+The `v0.6.1` All-in-One package bundles **`fchnsep`**, **`aerosep`**, and **`melos`** out of the box. To switch models:
+
+1. Open `melos-server.yaml` in your Melos folder (if it does not exist yet, run `melos-start.bat` / `melos-start.sh` once, or copy `melos-server.default.yaml` to `melos-server.yaml`).
+2. Change `hnsep_model` under `model:` (no manual file paths needed):
+   ```yaml
+   model:
+     hnsep_model: "aerosep" # Options: "fchnsep" | "aerosep" | "melos" | "vr" | "off" | "custom"
+   ```
+3. Save and restart `melos-server`. Disk separation caches and feature caches are isolated per model automatically, so **you do not need to delete old caches manually**.
+
+> **Other presets**: `"vr"` loads a user-supplied legacy `hnsep/vr/model.onnx`; `"off"` disables separation; `"custom"` loads a custom `.onnx` or `.aspm` file from `model.hnsep_model_path` (older configs setting only `hnsep_model_path` remain fully compatible).
+
+**Three-Tier Breath-Separation Model Roadmap:**
+
+| Tier | Config Value | Bundled Weights | Role & Characteristics | Current Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **Lightweight / Fast** | `"fchnsep"` | `neural/fchnsep_lynx1d_d256.onnx` | Fastest option (~20× faster end-to-end on CPU) with crisp breath and fricative separation; slightly softer on deep male bass notes, no 3rd plosive track | Bundled & ready to use |
+| **Balanced** | `"aerosep"` | `neural/aerosep_48k.onnx` (also supports `.aspm`) | Balanced speed and separation accuracy across deep male voices, high notes, and very quiet passages | **Bundled & ready; recommended right now if you want stronger separation quality** |
+| **Highest Quality (Planned)** | `"melos"` (Default) | `neural/melos-hnsep.onnx` | Apache-2.0 3-way model (includes `p/t/k` plosive restore via `transient_restore`), planned as the **quality-first tier** — targeting higher accuracy than AeroSep at an acceptable speed | **Next-gen retrained weights (`v0.6.2` plan) are in training preparation** — switch to `"aerosep"` in the meantime if you want higher separation quality now |
+
+#### 2. Prefer the Classic Sound? Switching Back to Legacy Parameters
 
 If you prefer the classic `hifisampler` or `Melos v0.2` behavior for any specific effect, you don't need to downgrade — toggle the matching option to `false` under `processing:` in `melos-server.yaml` and restart `melos-server`:
 
@@ -157,7 +181,6 @@ If you prefer the classic `hifisampler` or `Melos v0.2` behavior for any specifi
 | **Classic `Ht` / `Ho` / `Hr` / `HG`** | `neural_style_adapter: false` | Reverts to classic physical DSP tension, Klatt resonators, and square-LFO growl *(note: `Hd` relies on `StyleAdapter` and is disabled when off)* |
 | **Classic sustain loop** | `neural_sustain_coart: false` | Reverts to classic `loop_mode` looping (or keep enabled and add `He` flag per note) |
 | **Disable `v0.6` acoustic extras** | `coart_morph: false`<br>`intra_vb_anchor: false`<br>`transient_restore: false` | Disables vowel transition morphing, cross-pitch tone anchoring, and plosive restoration |
-| **Switch breath separator (`fchnsep` / `aerosep` / legacy `vr`)** | `model.hnsep_model: "fchnsep"` / `"aerosep"` / `"vr"` / `"off"` | Switches the separator preset cleanly with isolated per-model disk caches (legacy configs setting only `model.hnsep_model_path` remain fully compatible) |
 | **Classic single-note rendering** | Set OpenUtau Wavtool to `convergence` / `simple` | `melos` automatically falls back to standard per-note synthesis |
 
 ### Telemetry & Health Endpoints
