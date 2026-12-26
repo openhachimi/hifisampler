@@ -167,8 +167,8 @@ The `v0.6.1` All-in-One package bundles **`fchnsep`**, **`aerosep`**, and **`mel
 
 | Tier | Config Value | Bundled Weights | Role & Characteristics | Current Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **Lightweight / Fast** | `"fchnsep"` | `neural/fchnsep_lynx1d_d256.onnx` | Fastest option (~20× faster end-to-end on CPU) with crisp breath and fricative separation; slightly softer on deep male bass notes, no 3rd plosive track | Bundled & ready to use |
-| **Balanced** | `"aerosep"` | `neural/aerosep_48k.onnx` (also supports `.aspm`) | Balanced speed and separation accuracy across deep male voices, high notes, and very quiet passages | **Bundled & ready; recommended right now if you want stronger separation quality** |
+| **Lightweight / Fast** | `"fchnsep"` | `neural/fchnsep_lynx1d_d256.onnx` (by [yjzxkxdn](https://github.com/yjzxkxdn)) | Fastest option (~20× faster end-to-end on CPU) with crisp breath and fricative separation; slightly softer on deep male bass notes, no 3rd plosive track | Bundled & ready to use |
+| **Balanced** | `"aerosep"` | `neural/aerosep_48k.onnx` (from [KCKT0112/AeroSep](https://github.com/KCKT0112/AeroSep); also supports `.aspm`) | Balanced speed and separation accuracy across deep male voices, high notes, and very quiet passages | **Bundled & ready; recommended right now if you want stronger separation quality** |
 | **Highest Quality (Planned)** | `"melos"` (Default) | `neural/melos-hnsep.onnx` | Apache-2.0 3-way model (includes `p/t/k` plosive restore via `transient_restore`), planned as the **quality-first tier** — targeting higher accuracy than AeroSep at an acceptable speed | **Next-gen retrained weights (`v0.6.2` plan) are in training preparation** — switch to `"aerosep"` in the meantime if you want higher separation quality now |
 
 #### 2. Prefer the Classic Sound? Switching Back to Legacy Parameters
@@ -242,7 +242,7 @@ _Note: `B` and `V` were named `Hb` and `Hv` to avoid collisions with standard UT
      3. Preserve `pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/NOTICE.txt`, `NOTICE.zh-CN.txt`, and `STATEMENTS.txt` intact with the complete voice-contributor and dataset acknowledgement list;
      4. Document any modifications if weights are ever altered (the AIO ships the original OpenVPI weights with no parameter changes).
    - AeroSep 48 kHz inference adapter code under `rust/crates/hifi_onnx/src/aerosep/` is adapted from [`KCKT0112/AeroSep`](https://github.com/KCKT0112/AeroSep) under the **[MIT License](hnsep/LICENSE.aerosep)** (`Copyright (c) 2026 AeroSep Contributors`).
-   - `neural/fchnsep_lynx1d_d256.onnx` lightweight breath separator is bundled in `v0.6.1+` AIO releases with author permission under the **[MIT License](hnsep/LICENSE.fchnsep)**.
+   - `neural/fchnsep_lynx1d_d256.onnx` lightweight breath separator by [yjzxkxdn](https://github.com/yjzxkxdn), bundled in `v0.6.1+` AIO releases with author permission under the **[MIT License](hnsep/LICENSE.fchnsep)**.
 3. **Bundled & Optional Third-Party Breath Separator Weights**
    - **`AeroSep 48 kHz` Weights (`neural/aerosep_48k.onnx`, bundled in Non-Commercial AIO)**: From [`KCKT0112/AeroSep`](https://github.com/KCKT0112/AeroSep), subject to the **Non-Commercial research terms of the GTSinger corpus**. Pure Apache-2.0 `*-bins-only.*` archives contain no third-party weights.
    - **Legacy `hnsep` Weights (Not Bundled in AIO)**: Users who manually supply legacy `hnsep/vr/model.onnx` from [`yxlllc/vocal-remover` Release `hnsep_240512`](https://github.com/yxlllc/vocal-remover/releases/tag/hnsep_240512) remain responsible for complying with upstream non-commercial/redistribution constraints.
@@ -251,7 +251,8 @@ _Note: `B` and `V` were named `Hb` and `Hv` to avoid collisions with standard UT
 
 ## Acknowledgments
 
-- [yjzxkxdn](https://github.com/yjzxkxdn)
+- [yjzxkxdn](https://github.com/yjzxkxdn) — lightweight ultra-fast breath separator (`fchnsep_lynx1d_d256.onnx`) & project contributions
+- [KCKT0112/AeroSep](https://github.com/KCKT0112/AeroSep) — balanced 48 kHz breath separator (`AeroSep`) & inference reference
 - [openvpi](https://github.com/openvpi) for pc-nsf-hifigan
 - [yxlllc](https://github.com/yxlllc) & [tsurumeso](https://github.com/tsurumeso) for vocal-remover / HN-SEP
 - [MinaminoTenki](https://github.com/Lanhuace-Wan)

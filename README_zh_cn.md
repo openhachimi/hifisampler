@@ -167,8 +167,8 @@
 
 | 分级定位 | 配置值 | 内置权重 | 特点说明 | 当前状态 |
 | :--- | :--- | :--- | :--- | :--- |
-| **轻量极速** | `"fchnsep"` | `neural/fchnsep_lynx1d_d256.onnx` | 速度最快（CPU 端到端提速约 20×），清气声与齿音分离干脆；极低男声段略弱，不含第 3 路爆破音轨 | 已内置，立即可用 |
-| **均衡模型** | `"aerosep"` | `neural/aerosep_48k.onnx`（也支持 `.aspm`） | 速度与质量均衡，在低男声、高音及极轻音量下都有稳定的高分离精度 | **已内置，目前追求更高分离质量推荐先切此项** |
+| **轻量极速** | `"fchnsep"` | `neural/fchnsep_lynx1d_d256.onnx`（作者：[yjzxkxdn](https://github.com/yjzxkxdn)） | 速度最快（CPU 端到端提速约 20×），清气声与齿音分离干脆；极低男声段略弱，不含第 3 路爆破音轨 | 已内置，立即可用 |
+| **均衡模型** | `"aerosep"` | `neural/aerosep_48k.onnx`（来源：[KCKT0112/AeroSep](https://github.com/KCKT0112/AeroSep)，也支持 `.aspm`） | 速度与质量均衡，在低男声、高音及极轻音量下都有稳定的高分离精度 | **已内置，目前追求更高分离质量推荐先切此项** |
 | **最高质量（规划）** | `"melos"`（当前默认） | `neural/melos-hnsep.onnx` | Apache-2.0 三路模型（自带 `p/t/k` 爆破音保护 `transient_restore`），后续定位为**质量优先型**模型——目标在可接受速度下做到分离效果强于 AeroSep | **新版权重（`v0.6.2` 计划）正在训练准备中**，现阶段如需更强气声分离效果可先使用 `"aerosep"` |
 
 #### 2. 更喜欢旧版效果？按需切回经典参数
@@ -242,7 +242,7 @@ _注：为避免与传统 UTAU 重采样器同名但定义不同的 `B`、`V` �
      3. 完整保留 `pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/` 目录下的 `NOTICE.txt`、`NOTICE.zh-CN.txt` 与 `STATEMENTS.txt`，不得删改其中的全体声库授权人及公开数据集致谢名单；
      4. 若对权重做过微调或修改，需附加修改说明（本整合包保持原版官方权重未作参数调整）。
    - `rust/crates/hifi_onnx/src/aerosep/` 中的 AeroSep 48 kHz 推理适配代码改编自 [`KCKT0112/AeroSep`](https://github.com/KCKT0112/AeroSep)，遵循 **[MIT License](hnsep/LICENSE.aerosep)**（Copyright (c) 2026 AeroSep Contributors）。
-   - `neural/fchnsep_lynx1d_d256.onnx` 轻量气声分离模型经原作者许可随 `v0.6.1+` AIO 分发，附带 **[MIT License](hnsep/LICENSE.fchnsep)**。
+   - `neural/fchnsep_lynx1d_d256.onnx` 轻量气声分离模型由 [yjzxkxdn](https://github.com/yjzxkxdn) 制作，经原作者许可随 `v0.6.1+` AIO 分发，附带 **[MIT License](hnsep/LICENSE.fchnsep)**。
 3. **内置与可选第三方气声分离权重协议说明**
    - **`AeroSep 48 kHz` 权重（`neural/aerosep_48k.onnx`，随非商用 AIO 内置）**：源自 [`KCKT0112/AeroSep`](https://github.com/KCKT0112/AeroSep)，其预训练权重受上游 **GTSinger 语料非商用研究协议（Non-Commercial Only）** 约束；纯 Apache-2.0 的 `*-bins-only.*` 程序包不含任何第三方权重。
    - **旧版 `hnsep` 权重（AIO 不再内置）**：若用户手动从 [`yxlllc/vocal-remover` Release `hnsep_240512`](https://github.com/yxlllc/vocal-remover/releases/tag/hnsep_240512) 获取并放置旧版 `hnsep/vr/model.onnx`，请自行遵守上游非商业与再分发约束。
@@ -251,7 +251,8 @@ _注：为避免与传统 UTAU 重采样器同名但定义不同的 `B`、`V` �
 
 ## 感谢
 
-- [yjzxkxdn](https://github.com/yjzxkxdn)
+- [yjzxkxdn](https://github.com/yjzxkxdn) — 提供轻量极速气声分离模型 `fchnsep`（`fchnsep_lynx1d_d256.onnx`）及早期贡献
+- [KCKT0112/AeroSep](https://github.com/KCKT0112/AeroSep) — 提供 48 kHz 均衡气声分离模型 `AeroSep` 及推理实现参考
 - [openvpi](https://github.com/openvpi) for the pc-nsf-hifigan
 - [yxlllc](https://github.com/yxlllc) & [tsurumeso](https://github.com/tsurumeso) for vocal-remover / HN-SEP
 - [MinaminoTenki](https://github.com/Lanhuace-Wan)
