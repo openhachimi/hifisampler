@@ -8,6 +8,7 @@
 //! GPU forward passes on `VocoderSession` and `HnsepSession` are automatically serialized across
 //! worker threads via an internal runtime GPU mutex whenever `is_gpu_ep()` is `true`.
 
+pub mod aerosep;
 pub mod device;
 pub mod error;
 pub(crate) mod ffi;
@@ -23,9 +24,10 @@ pub use device::{
 };
 pub use error::OnnxError;
 pub use hnsep::{
-    discover_hnsep_path, resolve_hnsep_path, HnsepConfig, HnsepMaskOutput, HnsepModelKind,
-    HnsepSeparation, HnsepSession, DEFAULT_HNSEP_ONNX_PATHS, LEGACY_HNSEP_ONNX_PATHS,
-    MIN_HNSEP_THREE_WAY_FRAMES, PREFERRED_MELOS_HNSEP_ONNX_PATHS, TRANSIENT_GATE_SKIP_THRESHOLD,
+    discover_hnsep_path, discover_hnsep_preset, resolve_hnsep_path, HnsepConfig, HnsepMaskOutput,
+    HnsepModelKind, HnsepSeparation, HnsepSession, AEROSEP_MODEL_PATHS, DEFAULT_HNSEP_ONNX_PATHS,
+    FCHNSEP_ONNX_PATHS, LEGACY_HNSEP_ONNX_PATHS, MIN_HNSEP_THREE_WAY_FRAMES,
+    PREFERRED_MELOS_HNSEP_ONNX_PATHS, TRANSIENT_GATE_SKIP_THRESHOLD,
 };
 pub use loader::{resolve_ort_library_candidates, resolve_ort_library_path};
 pub use neural::{

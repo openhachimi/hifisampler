@@ -13,6 +13,18 @@ use crate::session::OrtSession;
 pub const PREFERRED_MELOS_HNSEP_ONNX_PATHS: &[&str] =
     &["neural/melos-hnsep.onnx", "neural/melos-hnsep_fp16.onnx"];
 
+/// Lightweight ultra-fast FCHnsep Lynx1D d256 ONNX relative paths.
+pub const FCHNSEP_ONNX_PATHS: &[&str] = &["neural/fchnsep_lynx1d_d256.onnx", "neural/fchnsep.onnx"];
+
+/// Balanced AeroSep 48 kHz model relative paths (ONNX or Pure-Rust `.aspm`).
+pub const AEROSEP_MODEL_PATHS: &[&str] = &[
+    "neural/aerosep_48k.onnx",
+    "neural/aerosep_48k_fp16.aspm",
+    "neural/aerosep_48k_q8.aspm",
+    "neural/aerosep.onnx",
+    "neural/aerosep.aspm",
+];
+
 /// Legacy 1-output VR HN-SEP ONNX relative fallback paths.
 pub const LEGACY_HNSEP_ONNX_PATHS: &[&str] = &["hnsep/vr/model.onnx", "hnsep/vr/model_fp16.onnx"];
 
@@ -21,6 +33,7 @@ pub const LEGACY_HNSEP_ONNX_PATHS: &[&str] = &["hnsep/vr/model.onnx", "hnsep/vr/
 pub const DEFAULT_HNSEP_ONNX_PATHS: &[&str] = &[
     "neural/melos-hnsep.onnx",
     "neural/melos-hnsep_fp16.onnx",
+    "neural/fchnsep_lynx1d_d256.onnx",
     "hnsep/vr/model.onnx",
     "hnsep/vr/model_fp16.onnx",
 ];
@@ -32,14 +45,36 @@ pub const MIN_HNSEP_THREE_WAY_FRAMES: usize = 8;
 /// Threshold below which 3-output `MelosHnsepTransientNet` skips the transient ISTFT completely.
 pub const TRANSIENT_GATE_SKIP_THRESHOLD: f32 = 0.08;
 
-/// Auto-detected HN-SEP ONNX topology.
+/// Auto-detected HN-SEP model topology.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HnsepModelKind {
     /// Legacy 1-output `hnsep/vr/model.onnx` (`input -> output`, uses `32 * hop` padding).
     LegacyTwoWay,
+    /// Lightweight 1-output `fchnsep_lynx1d_d256.onnx` (`input -> output`, stride-1, no `32 * hop` pad).
+    FchTwoWay,
     /// Melos Route A 3-output `neural/melos-hnsep.onnx` (`input -> output, mask_trans, trans_gate`,
     /// no `32 * hop` padding, only `T < 8` edge-padding).
     MelosThreeWay,
+    /// AeroSep 48 kHz Dual-Mode ONNX (`spec_re, spec_im, f0_100hz -> mask_re, mask_im`).
+    AeroSepOnnx,
+    /// AeroSep 48 kHz Pure-Rust `.aspm` (`FP16` or `Q8_0`, zero ONNX Runtime dependency).
+    AeroSepAspm,
+}
+
+impl HnsepModelKind {
+    /// Stable short tag used to isolate HN-SEP disk caches across different separator models.
+    ///
+    /// `MelosThreeWay` returns `""` to remain backwards-compatible with existing
+    /// `<stem>_hnsep.melos.bin` caches created by Melos v0.6.0.
+    pub fn cache_tag(self) -> &'static str {
+        match self {
+            Self::MelosThreeWay => "",
+            Self::FchTwoWay => "fchnsep",
+            Self::AeroSepOnnx => "aerosep_onnx",
+            Self::AeroSepAspm => "aerosep_aspm",
+            Self::LegacyTwoWay => "vr",
+        }
+    }
 }
 
 /// Raw STFT-domain complex masks and frame-level transient gate returned by HN-SEP ONNX inference.
@@ -83,6 +118,85 @@ impl Default for HnsepConfig {
     }
 }
 
+fn is_supported_hnsep_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("onnx") || e.eq_ignore_ascii_case("aspm"))
+}
+
+fn search_relative_candidates(
+    search_root: &Path,
+    candidates: &[&str],
+) -> Result<PathBuf, OnnxError> {
+    let mut checked = Vec::new();
+    for rel in candidates {
+        let cand = search_root.join(rel);
+        if !checked.contains(&cand) {
+            checked.push(cand.clone());
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    for base in [
+        std::env::current_dir().ok(),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let mut cur = Some(base.as_path());
+        for _ in 0..=6 {
+            let Some(dir) = cur else { break };
+            for rel in candidates {
+                let cand = dir.join(rel);
+                if !checked.contains(&cand) {
+                    checked.push(cand.clone());
+                    if cand.is_file() {
+                        return Ok(cand);
+                    }
+                }
+            }
+            cur = dir.parent();
+        }
+    }
+    Err(OnnxError::ModelNotFound {
+        path: PathBuf::from(candidates.first().copied().unwrap_or("hnsep")),
+        checked,
+    })
+}
+
+/// Discover an HN-SEP model by named preset (`"melos"`, `"fchnsep"`, `"aerosep"`, `"vr"`, `"off"`,
+/// `"custom"`, or `"auto"`).
+///
+/// Explicit presets (`"melos"`, `"fchnsep"`, `"aerosep"`, `"vr"`) fail clearly when their weights
+/// are missing instead of silently loading a different separator model.
+pub fn discover_hnsep_preset(
+    search_root: &Path,
+    preset: &str,
+    configured_path: &str,
+) -> Result<Option<PathBuf>, OnnxError> {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "disabled" | "false" => Ok(None),
+        "melos" => search_relative_candidates(search_root, PREFERRED_MELOS_HNSEP_ONNX_PATHS).map(Some),
+        "fchnsep" | "fch" | "lynx1d" => {
+            search_relative_candidates(search_root, FCHNSEP_ONNX_PATHS).map(Some)
+        }
+        "aerosep" | "aero" => {
+            search_relative_candidates(search_root, AEROSEP_MODEL_PATHS).map(Some)
+        }
+        "vr" | "legacy" => search_relative_candidates(search_root, LEGACY_HNSEP_ONNX_PATHS).map(Some),
+        "" | "auto" | "custom" => discover_hnsep_path(search_root, configured_path),
+        other => Err(OnnxError::InvalidInput {
+            message: format!(
+                "Unknown hnsep_model preset '{other}' (expected one of: melos, fchnsep, aerosep, vr, off, custom)"
+            ),
+        }),
+    }
+}
+
 /// Auto-discovery helper preferring `neural/melos-hnsep.onnx` when present and falling back
 /// cleanly to `hnsep/vr/model.onnx`, while respecting explicit `configured_path == ""` no-HNSEP mode.
 pub fn discover_hnsep_path(
@@ -105,11 +219,7 @@ pub fn discover_hnsep_path(
             search_root.join(raw)
         };
 
-        if candidate
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
-        {
+        if is_supported_hnsep_ext(&candidate) {
             checked.push(candidate.clone());
             if candidate.is_file() {
                 return Ok(Some(candidate));
@@ -146,11 +256,7 @@ pub fn resolve_hnsep_path(configured_path: impl AsRef<Path>) -> Result<PathBuf, 
     let raw = configured_path.as_ref();
     let mut checked = Vec::new();
 
-    if raw
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
-    {
+    if is_supported_hnsep_ext(raw) {
         checked.push(raw.to_path_buf());
         if raw.is_file() {
             return Ok(raw.to_path_buf());
@@ -285,18 +391,106 @@ fn match_mask_freq_and_time(
     }
 }
 
-/// ONNX Runtime inference session for harmonic-noise / plosive-transient separation.
+struct AeroSepOnnxState {
+    session: OrtSession,
+    stft: crate::aerosep::stft::StftProcessor,
+    spec_re_name: String,
+    spec_im_name: String,
+    f0_name: Option<String>,
+    mask_re_name: String,
+    mask_im_name: String,
+}
+
+enum HnsepBackend {
+    StandardOnnx(OrtSession),
+    AeroSepOnnx(Box<AeroSepOnnxState>),
+    AeroSepAspm {
+        separator: Box<crate::aerosep::AspmSeparator>,
+        model_path: PathBuf,
+    },
+}
+
+/// Inference session for harmonic-noise / plosive-transient separation.
 ///
 /// Auto-detects at model load time:
 /// - **Legacy 1-output** `hnsep/vr/model.onnx` (`input -> output`): preserves `32 * hop` padding
 ///   and 2-way `y_harm / y_breath` separation bit-compatibly.
+/// - **Lightweight 1-output** `fchnsep_lynx1d_d256.onnx` (`input -> output`): stride-1 44.1 kHz
+///   2-way separation without `32 * hop` padding.
 /// - **Route A 3-output** `neural/melos-hnsep.onnx` (`input -> output, mask_trans, trans_gate`):
 ///   skips `32 * hop` padding (edge-padding only when `T < 8`), and skips transient ISTFT
 ///   completely when `trans_gate_max < 0.08`.
+/// - **AeroSep 48 kHz ONNX** (`spec_re, spec_im, f0_100hz -> mask_re, mask_im`): resamples to
+///   48 kHz, runs AeroSep STFT (`n_fft=2048, hop=480, win=1920`), and resamples back with exact
+///   waveform conservation `breath = wave - harmonic`.
+/// - **AeroSep 48 kHz Pure-Rust `.aspm`** (`FP16` / `Q8_0`): zero ONNX Runtime dependency.
+fn compute_hnsep_cache_tag(
+    kind: HnsepModelKind,
+    model_path: &Path,
+    aspm_quant: Option<&str>,
+) -> String {
+    let fname = model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match kind {
+        HnsepModelKind::MelosThreeWay => {
+            if fname.starts_with("melos-hnsep") || fname.starts_with("melos_hnsep") {
+                String::new()
+            } else {
+                format!("melos_{:08x}", fnv1a32(fname.as_bytes()))
+            }
+        }
+        HnsepModelKind::FchTwoWay => {
+            if fname.contains("fchnsep_lynx1d_d256") || fname == "fchnsep.onnx" {
+                "fchnsep".to_string()
+            } else {
+                format!("fch_{:08x}", fnv1a32(fname.as_bytes()))
+            }
+        }
+        HnsepModelKind::AeroSepOnnx => {
+            if fname == "aerosep_48k.onnx" || fname == "aerosep.onnx" {
+                "aerosep_onnx".to_string()
+            } else {
+                format!("aerosep_onnx_{:08x}", fnv1a32(fname.as_bytes()))
+            }
+        }
+        HnsepModelKind::AeroSepAspm => {
+            let q = aspm_quant.unwrap_or("").to_ascii_lowercase();
+            if q.contains("q8") || fname.contains("_q8") {
+                "aerosep_q8".to_string()
+            } else if q.contains("fp16") || q.contains("f16") || fname.contains("fp16") {
+                "aerosep_fp16".to_string()
+            } else {
+                format!("aerosep_aspm_{:08x}", fnv1a32(fname.as_bytes()))
+            }
+        }
+        HnsepModelKind::LegacyTwoWay => {
+            if fname == "model.onnx" || fname == "model_fp16.onnx" {
+                "vr".to_string()
+            } else {
+                format!("custom_{:08x}", fnv1a32(fname.as_bytes()))
+            }
+        }
+    }
+}
+
+#[inline]
+fn fnv1a32(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
 pub struct HnsepSession {
-    inner: OrtSession,
+    backend: HnsepBackend,
     config: HnsepConfig,
     model_kind: HnsepModelKind,
+    cache_tag: String,
     input_name: String,
     output_name: String,
     mask_trans_name: Option<String>,
@@ -304,35 +498,126 @@ pub struct HnsepSession {
 }
 
 impl HnsepSession {
-    /// Load an HN-SEP ONNX model (resolving `.pt` config paths to sibling `.onnx` if present).
+    /// Load an HN-SEP model (`.onnx` or `.aspm`, resolving `.pt` config paths to sibling `.onnx`).
     pub fn load(path: impl AsRef<Path>, device: DevicePreference) -> Result<Self, OnnxError> {
         Self::load_with_config(path, &SessionConfig::with_device(device))
     }
 
-    /// Load an HN-SEP ONNX model with full [`SessionConfig`].
+    /// Load an HN-SEP model with full [`SessionConfig`].
     pub fn load_with_config(
         path: impl AsRef<Path>,
         config: &SessionConfig,
     ) -> Result<Self, OnnxError> {
         let resolved = resolve_hnsep_path(path)?;
+        if resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("aspm"))
+        {
+            return Self::from_aspm_file(resolved);
+        }
         let inner = OrtSession::from_file(resolved, config)?;
         Self::from_session(inner)
     }
 
-    /// Load an HN-SEP ONNX model using an explicit [`OrtRuntime`].
+    /// Load an HN-SEP model using an explicit [`OrtRuntime`].
     pub fn load_with_runtime(
         runtime: Arc<OrtRuntime>,
         path: impl AsRef<Path>,
         config: &SessionConfig,
     ) -> Result<Self, OnnxError> {
         let resolved = resolve_hnsep_path(path)?;
+        if resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("aspm"))
+        {
+            return Self::from_aspm_file(resolved);
+        }
         let inner = OrtSession::from_file_with_runtime(runtime, resolved, config)?;
         Self::from_session(inner)
+    }
+
+    fn from_aspm_file(path: PathBuf) -> Result<Self, OnnxError> {
+        let sep = crate::aerosep::AspmSeparator::load(&path).map_err(|message| {
+            OnnxError::InvalidModel {
+                path: path.clone(),
+                message,
+            }
+        })?;
+        let cfg = HnsepConfig {
+            n_fft: sep.cfg.n_fft,
+            hop_length: sep.cfg.hop_length,
+            expected_freq_bins: Some(sep.cfg.active_bins),
+        };
+        let cache_tag =
+            compute_hnsep_cache_tag(HnsepModelKind::AeroSepAspm, &path, Some(&sep.quant));
+        Ok(Self {
+            backend: HnsepBackend::AeroSepAspm {
+                separator: Box::new(sep),
+                model_path: path,
+            },
+            config: cfg,
+            model_kind: HnsepModelKind::AeroSepAspm,
+            cache_tag,
+            input_name: "spec_re".to_string(),
+            output_name: "mask_re".to_string(),
+            mask_trans_name: None,
+            trans_gate_name: None,
+        })
     }
 
     fn from_session(inner: OrtSession) -> Result<Self, OnnxError> {
         let inputs = inner.inputs();
         let outputs = inner.outputs();
+
+        // Auto-detect AeroSep 48 kHz ONNX (`spec_re`, `spec_im`, optional `f0_100hz` -> `mask_re`, `mask_im`)
+        let aero_re_in = inputs.iter().find(|m| m.name == "spec_re");
+        let aero_im_in = inputs.iter().find(|m| m.name == "spec_im");
+        let aero_re_out = outputs.iter().find(|m| m.name == "mask_re");
+        let aero_im_out = outputs.iter().find(|m| m.name == "mask_im");
+        if let (Some(in_re), Some(in_im), Some(out_re), Some(out_im)) =
+            (aero_re_in, aero_im_in, aero_re_out, aero_im_out)
+        {
+            let f0_name = inputs
+                .iter()
+                .find(|m| m.name == "f0_100hz" || m.name == "f0")
+                .map(|m| m.name.clone());
+            let spec_re_name = in_re.name.clone();
+            let spec_im_name = in_im.name.clone();
+            let mask_re_name = out_re.name.clone();
+            let mask_im_name = out_im.name.clone();
+            let stft = crate::aerosep::stft::StftProcessor::new(
+                crate::aerosep::AEROSEP_N_FFT,
+                crate::aerosep::AEROSEP_HOP,
+                crate::aerosep::AEROSEP_WIN,
+            );
+            let cfg = HnsepConfig {
+                n_fft: crate::aerosep::AEROSEP_N_FFT,
+                hop_length: crate::aerosep::AEROSEP_HOP,
+                expected_freq_bins: Some(crate::aerosep::AEROSEP_ACTIVE_BINS),
+            };
+            let cache_tag =
+                compute_hnsep_cache_tag(HnsepModelKind::AeroSepOnnx, inner.model_path(), None);
+            return Ok(Self {
+                input_name: spec_re_name.clone(),
+                output_name: mask_re_name.clone(),
+                mask_trans_name: None,
+                trans_gate_name: None,
+                model_kind: HnsepModelKind::AeroSepOnnx,
+                cache_tag,
+                config: cfg,
+                backend: HnsepBackend::AeroSepOnnx(Box::new(AeroSepOnnxState {
+                    session: inner,
+                    stft,
+                    spec_re_name,
+                    spec_im_name,
+                    f0_name,
+                    mask_re_name,
+                    mask_im_name,
+                })),
+            });
+        }
 
         let in_meta = inputs
             .iter()
@@ -363,6 +648,14 @@ impl HnsepSession {
                 .filter(|m| m.name != out_meta.name && (2..=3).contains(&m.dims.len()))
         });
 
+        let fname_lower = inner
+            .model_path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_fch = fname_lower.contains("fch") || fname_lower.contains("lynx1d");
+
         let (model_kind, mask_trans_name, trans_gate_name) =
             match (mask_trans_meta, trans_gate_meta) {
                 (Some(mt), Some(tg)) => (
@@ -370,6 +663,7 @@ impl HnsepSession {
                     Some(mt.name.clone()),
                     Some(tg.name.clone()),
                 ),
+                _ if is_fch => (HnsepModelKind::FchTwoWay, None, None),
                 _ => (HnsepModelKind::LegacyTwoWay, None, None),
             };
 
@@ -382,6 +676,7 @@ impl HnsepSession {
 
         let mut cfg = read_sibling_config_yaml(inner.model_path());
         cfg.expected_freq_bins = expected_freq_bins;
+        let cache_tag = compute_hnsep_cache_tag(model_kind, inner.model_path(), None);
 
         Ok(Self {
             input_name: in_meta.name.clone(),
@@ -389,8 +684,9 @@ impl HnsepSession {
             mask_trans_name,
             trans_gate_name,
             model_kind,
+            cache_tag,
             config: cfg,
-            inner,
+            backend: HnsepBackend::StandardOnnx(inner),
         })
     }
 
@@ -458,9 +754,21 @@ impl HnsepSession {
             })?;
         let in_dims = [batch as i64, 2i64, target_freq as i64, run_time as i64];
 
+        let inner = match &self.backend {
+            HnsepBackend::StandardOnnx(sess) => sess,
+            HnsepBackend::AeroSepOnnx(_) | HnsepBackend::AeroSepAspm { .. } => {
+                return Err(OnnxError::InvalidInput {
+                    message: format!(
+                        "forward_three_way_timed expects 44.1 kHz [B,2,F,T] STFT tensor; use separate_three_way_with_stft_sr for {:?}",
+                        self.model_kind
+                    ),
+                });
+            }
+        };
+
         match self.model_kind {
-            HnsepModelKind::LegacyTwoWay => {
-                let (mut outputs, gpu_wait_ms) = self.inner.run_f32_timed(
+            HnsepModelKind::LegacyTwoWay | HnsepModelKind::FchTwoWay => {
+                let (mut outputs, gpu_wait_ms) = inner.run_f32_timed(
                     &[(&self.input_name, &in_dims, input_slice)],
                     &[&self.output_name],
                 )?;
@@ -502,18 +810,18 @@ impl HnsepSession {
                     self.mask_trans_name
                         .as_deref()
                         .ok_or_else(|| OnnxError::InvalidModel {
-                            path: self.inner.model_path().to_path_buf(),
+                            path: inner.model_path().to_path_buf(),
                             message: "3-way HN-SEP missing mask_trans output name".to_string(),
                         })?;
                 let tg_name =
                     self.trans_gate_name
                         .as_deref()
                         .ok_or_else(|| OnnxError::InvalidModel {
-                            path: self.inner.model_path().to_path_buf(),
+                            path: inner.model_path().to_path_buf(),
                             message: "3-way HN-SEP missing trans_gate output name".to_string(),
                         })?;
 
-                let (outputs, gpu_wait_ms) = self.inner.run_f32_timed(
+                let (outputs, gpu_wait_ms) = inner.run_f32_timed(
                     &[(&self.input_name, &in_dims, input_slice)],
                     &[&self.output_name, mt_name, tg_name],
                 )?;
@@ -633,6 +941,7 @@ impl HnsepSession {
                     gpu_wait_ms,
                 ))
             }
+            HnsepModelKind::AeroSepOnnx | HnsepModelKind::AeroSepAspm => unreachable!(),
         }
     }
 
@@ -696,26 +1005,48 @@ impl HnsepSession {
     }
 
     /// Perform full waveform 3-way separation (`harmonic`, `breath`, optional `transient`) using
-    /// an [`HnsepStft`] configured from this session's `n_fft` / `hop_length`.
-    ///
-    /// - Legacy 1-output models keep `32 * hop` padding and return `transient = None`,
-    ///   `breath = wave - harmonic`.
-    /// - 3-output `MelosHnsepTransientNet` skips `32 * hop` padding (edge-padding only when `T < 8`),
-    ///   skips the transient ISTFT completely when `trans_gate_max < 0.08`, and guarantees exact
-    ///   waveform conservation `breath = wave - harmonic - transient`.
+    /// an [`HnsepStft`] configured from this session's `n_fft` / `hop_length` (assuming 44.1 kHz).
     pub fn separate_three_way(&self, wave: &[f32]) -> Result<HnsepSeparation, OnnxError> {
-        let stft = HnsepStft::new(self.config.n_fft, self.config.hop_length).map_err(|e| {
-            OnnxError::InvalidInput {
-                message: format!("failed to initialize HnsepStft: {e}"),
-            }
-        })?;
-        self.separate_three_way_with_stft(wave, &stft)
+        self.separate_three_way_sr(wave, 44_100)
     }
 
-    /// Perform full waveform 3-way separation using a caller-owned [`HnsepStft`] instance.
+    /// Perform full waveform separation at an explicit `sample_rate` (supporting 44.1 kHz STFT
+    /// models as well as 48 kHz AeroSep ONNX / `.aspm` models with automatic resampling).
+    pub fn separate_three_way_sr(
+        &self,
+        wave: &[f32],
+        sample_rate: u32,
+    ) -> Result<HnsepSeparation, OnnxError> {
+        match &self.backend {
+            HnsepBackend::AeroSepOnnx(_) | HnsepBackend::AeroSepAspm { .. } => {
+                self.separate_aerosep_at_sr(wave, sample_rate)
+            }
+            HnsepBackend::StandardOnnx(_) => {
+                let stft =
+                    HnsepStft::new(self.config.n_fft, self.config.hop_length).map_err(|e| {
+                        OnnxError::InvalidInput {
+                            message: format!("failed to initialize HnsepStft: {e}"),
+                        }
+                    })?;
+                self.separate_three_way_with_stft_sr(wave, sample_rate, &stft)
+            }
+        }
+    }
+
+    /// Perform full waveform 3-way separation using a caller-owned [`HnsepStft`] instance (44.1 kHz).
     pub fn separate_three_way_with_stft(
         &self,
         wave: &[f32],
+        stft: &HnsepStft,
+    ) -> Result<HnsepSeparation, OnnxError> {
+        self.separate_three_way_with_stft_sr(wave, 44_100, stft)
+    }
+
+    /// Perform full waveform separation using a caller-owned [`HnsepStft`] and explicit `sample_rate`.
+    pub fn separate_three_way_with_stft_sr(
+        &self,
+        wave: &[f32],
+        sample_rate: u32,
         stft: &HnsepStft,
     ) -> Result<HnsepSeparation, OnnxError> {
         if wave.is_empty() {
@@ -727,9 +1058,19 @@ impl HnsepSession {
             });
         }
 
+        if matches!(
+            self.model_kind,
+            HnsepModelKind::AeroSepOnnx | HnsepModelKind::AeroSepAspm
+        ) {
+            return self.separate_aerosep_at_sr(wave, sample_rate);
+        }
+
         let prepared = match self.model_kind {
             HnsepModelKind::LegacyTwoWay => stft.prepare_input(wave),
-            HnsepModelKind::MelosThreeWay => stft.prepare_input_direct(wave),
+            HnsepModelKind::FchTwoWay | HnsepModelKind::MelosThreeWay => {
+                stft.prepare_input_direct(wave)
+            }
+            HnsepModelKind::AeroSepOnnx | HnsepModelKind::AeroSepAspm => unreachable!(),
         }
         .map_err(|e| OnnxError::InvalidInput {
             message: format!("HN-SEP STFT prepare failed: {e}"),
@@ -780,6 +1121,202 @@ impl HnsepSession {
         })
     }
 
+    fn run_aerosep_onnx_chunk_48k(&self, wav_48k: &[f32]) -> Result<Vec<f32>, OnnxError> {
+        let HnsepBackend::AeroSepOnnx(state) = &self.backend else {
+            return Err(OnnxError::InvalidInput {
+                message: "run_aerosep_onnx_chunk_48k called on non-AeroSepOnnx session".to_string(),
+            });
+        };
+        let AeroSepOnnxState {
+            session,
+            stft,
+            spec_re_name,
+            spec_im_name,
+            f0_name,
+            mask_re_name,
+            mask_im_name,
+        } = state.as_ref();
+
+        let n_len = wav_48k.len();
+        if n_len == 0 {
+            return Ok(Vec::new());
+        }
+        let (t_f, spec_re, spec_im) = stft.stft(wav_48k);
+        let rem = (4 - (t_f % 4)) % 4;
+        let t4 = t_f + rem;
+        let f_bins = crate::aerosep::AEROSEP_ACTIVE_BINS;
+        let n_bins_full = stft.n_bins;
+
+        let mut re_in = vec![0.0f32; f_bins * t4];
+        let mut im_in = vec![0.0f32; f_bins * t4];
+        for f in 0..f_bins {
+            let src_off = f * t_f;
+            let dst_off = f * t4;
+            re_in[dst_off..dst_off + t_f].copy_from_slice(&spec_re[src_off..src_off + t_f]);
+            im_in[dst_off..dst_off + t_f].copy_from_slice(&spec_im[src_off..src_off + t_f]);
+        }
+        let f0_in = vec![0.0f32; t4];
+
+        let spec_dims = [1i64, f_bins as i64, t4 as i64];
+        let f0_dims = [1i64, t4 as i64];
+        let mut feeds: Vec<(&str, &[i64], &[f32])> = vec![
+            (spec_re_name.as_str(), &spec_dims, &re_in),
+            (spec_im_name.as_str(), &spec_dims, &im_in),
+        ];
+        if let Some(ref f0n) = f0_name {
+            feeds.push((f0n.as_str(), &f0_dims, &f0_in));
+        }
+
+        let (outputs, _) =
+            session.run_f32_timed(&feeds, &[mask_re_name.as_str(), mask_im_name.as_str()])?;
+        if outputs.len() != 2 {
+            return Err(OnnxError::InvalidInput {
+                message: format!("AeroSep ONNX expected 2 outputs, got {}", outputs.len()),
+            });
+        }
+        let (re_dims, mask_re) = &outputs[0];
+        let (im_dims, mask_im) = &outputs[1];
+        let expected_numel = f_bins * t4;
+        if mask_re.len() < expected_numel || mask_im.len() < expected_numel {
+            return Err(OnnxError::ShapeMismatch {
+                expected: format!("[1, {f_bins}, {t4}]"),
+                actual: format!("mask_re={re_dims:?}, mask_im={im_dims:?}"),
+            });
+        }
+
+        let mut sh_re = vec![0.0f32; n_bins_full * t_f];
+        let mut sh_im = vec![0.0f32; n_bins_full * t_f];
+        for f in 0..f_bins {
+            let sp_off = f * t_f;
+            let m_off = f * t4;
+            for t in 0..t_f {
+                let mr = mask_re[m_off + t];
+                let mi = mask_im[m_off + t];
+                let mr = if mr.is_finite() { mr } else { 0.0 };
+                let mi = if mi.is_finite() { mi } else { 0.0 };
+                let sr = spec_re[sp_off + t];
+                let si = spec_im[sp_off + t];
+                sh_re[sp_off + t] = sr * mr - si * mi;
+                sh_im[sp_off + t] = sr * mi + si * mr;
+            }
+        }
+        if f_bins < n_bins_full {
+            let nyq_off = f_bins * t_f;
+            let last_m_off = (f_bins - 1) * t4;
+            for t in 0..t_f {
+                let mr = mask_re[last_m_off + t];
+                let mr = if mr.is_finite() { mr } else { 0.0 };
+                sh_re[nyq_off + t] = spec_re[nyq_off + t] * mr;
+                sh_im[nyq_off + t] = 0.0;
+            }
+        }
+
+        Ok(stft.istft(&sh_re, &sh_im, t_f, n_len))
+    }
+
+    fn separate_aerosep_at_sr(
+        &self,
+        wave: &[f32],
+        sample_rate: u32,
+    ) -> Result<HnsepSeparation, OnnxError> {
+        if wave.is_empty() {
+            return Ok(HnsepSeparation {
+                harmonic: Vec::new(),
+                breath: Vec::new(),
+                transient: None,
+                trans_gate_max: 0.0,
+            });
+        }
+
+        match &self.backend {
+            HnsepBackend::AeroSepAspm { separator, .. } => {
+                let (harmonic, breath) = separator.separate_at_sr(wave, sample_rate);
+                Ok(HnsepSeparation {
+                    harmonic,
+                    breath,
+                    transient: None,
+                    trans_gate_max: 0.0,
+                })
+            }
+            HnsepBackend::AeroSepOnnx(_) => {
+                let target_sr = crate::aerosep::AEROSEP_SR;
+                let wav_48k = if sample_rate == target_sr {
+                    wave.to_vec()
+                } else {
+                    crate::aerosep::resample_sinc_mono(wave, sample_rate, target_sr, None)
+                };
+
+                // Chunk long audio (> 16s) with 0.5s crossfade to keep GPU VRAM bounded.
+                let total = wav_48k.len();
+                let chunk = (target_sr as usize) * 8;
+                let overlap = (target_sr as usize) / 2;
+                let harm_48k = if total <= chunk * 2 {
+                    self.run_aerosep_onnx_chunk_48k(&wav_48k)?
+                } else {
+                    let step = chunk - overlap;
+                    let mut acc = vec![0.0f32; total];
+                    let mut weight = vec![0.0f32; total];
+                    let mut pos = 0usize;
+                    while pos < total {
+                        let end = (pos + chunk).min(total);
+                        let pred = self.run_aerosep_onnx_chunk_48k(&wav_48k[pos..end])?;
+                        let seg_len = pred.len();
+                        for i in 0..seg_len {
+                            let mut w = 1.0f32;
+                            if pos > 0 && overlap > 0 && i < overlap && seg_len >= overlap {
+                                w = (i as f32) / ((overlap - 1).max(1) as f32);
+                            }
+                            if end < total
+                                && overlap > 0
+                                && i + overlap >= seg_len
+                                && seg_len >= overlap
+                            {
+                                let rem_i = i + overlap - seg_len;
+                                let wf = 1.0 - (rem_i as f32) / ((overlap - 1).max(1) as f32);
+                                w = w.min(wf);
+                            }
+                            acc[pos + i] += pred[i] * w;
+                            weight[pos + i] += w;
+                        }
+                        if end == total {
+                            break;
+                        }
+                        pos += step;
+                    }
+                    for (a, &w) in acc.iter_mut().zip(weight.iter()) {
+                        if w > 1.0e-8 {
+                            *a /= w;
+                        }
+                    }
+                    acc
+                };
+
+                let harmonic = if sample_rate == target_sr {
+                    harm_48k
+                } else {
+                    crate::aerosep::resample_sinc_mono(
+                        &harm_48k,
+                        target_sr,
+                        sample_rate,
+                        Some(wave.len()),
+                    )
+                };
+                let breath: Vec<f32> = wave
+                    .iter()
+                    .zip(harmonic.iter())
+                    .map(|(&y, &h)| y - h)
+                    .collect();
+                Ok(HnsepSeparation {
+                    harmonic,
+                    breath,
+                    transient: None,
+                    trans_gate_max: 0.0,
+                })
+            }
+            HnsepBackend::StandardOnnx(_) => unreachable!(),
+        }
+    }
+
     /// Backwards-compatible 2-way waveform separation returning `(harmonic, aperiodic)` where
     /// `aperiodic[i] = wave[i] - harmonic[i]`.
     pub fn separate(&self, wave: &[f32]) -> Result<(Vec<f32>, Vec<f32>), OnnxError> {
@@ -798,10 +1335,42 @@ impl HnsepSession {
 
     /// Run a short dummy forward pass to warm up execution provider kernels.
     pub fn warmup(&self) -> Result<(), OnnxError> {
-        let f = self.config.expected_freq_bins.unwrap_or(1025);
-        let dummy = Array4::<f32>::zeros((1, 2, f, 32));
-        let _ = self.forward_three_way(dummy.view())?;
-        Ok(())
+        match &self.backend {
+            HnsepBackend::StandardOnnx(_) => {
+                let f = self.config.expected_freq_bins.unwrap_or(1025);
+                let dummy = Array4::<f32>::zeros((1, 2, f, 32));
+                let _ = self.forward_three_way(dummy.view())?;
+                Ok(())
+            }
+            HnsepBackend::AeroSepOnnx(state) => {
+                let AeroSepOnnxState {
+                    session,
+                    spec_re_name,
+                    spec_im_name,
+                    f0_name,
+                    mask_re_name,
+                    mask_im_name,
+                    ..
+                } = state.as_ref();
+                let f_bins = crate::aerosep::AEROSEP_ACTIVE_BINS;
+                let t4 = 16usize;
+                let zeros_spec = vec![0.0f32; f_bins * t4];
+                let zeros_f0 = vec![0.0f32; t4];
+                let spec_dims = [1i64, f_bins as i64, t4 as i64];
+                let f0_dims = [1i64, t4 as i64];
+                let mut feeds: Vec<(&str, &[i64], &[f32])> = vec![
+                    (spec_re_name.as_str(), &spec_dims, &zeros_spec),
+                    (spec_im_name.as_str(), &spec_dims, &zeros_spec),
+                ];
+                if let Some(ref f0n) = f0_name {
+                    feeds.push((f0n.as_str(), &f0_dims, &zeros_f0));
+                }
+                let _ = session
+                    .run_f32_timed(&feeds, &[mask_re_name.as_str(), mask_im_name.as_str()])?;
+                Ok(())
+            }
+            HnsepBackend::AeroSepAspm { .. } => Ok(()),
+        }
     }
 
     pub fn config(&self) -> &HnsepConfig {
@@ -810,6 +1379,10 @@ impl HnsepSession {
 
     pub fn model_kind(&self) -> HnsepModelKind {
         self.model_kind
+    }
+
+    pub fn cache_tag(&self) -> &str {
+        self.cache_tag.as_str()
     }
 
     pub fn is_three_way(&self) -> bool {
@@ -821,19 +1394,35 @@ impl HnsepSession {
     }
 
     pub fn execution_provider(&self) -> &ExecutionProvider {
-        self.inner.execution_provider()
+        match &self.backend {
+            HnsepBackend::StandardOnnx(s) => s.execution_provider(),
+            HnsepBackend::AeroSepOnnx(state) => state.session.execution_provider(),
+            HnsepBackend::AeroSepAspm { .. } => &ExecutionProvider::Cpu,
+        }
     }
 
     pub fn is_gpu_ep(&self) -> bool {
-        self.inner.is_gpu_ep()
+        match &self.backend {
+            HnsepBackend::StandardOnnx(s) => s.is_gpu_ep(),
+            HnsepBackend::AeroSepOnnx(state) => state.session.is_gpu_ep(),
+            HnsepBackend::AeroSepAspm { .. } => false,
+        }
     }
 
     pub fn fallback_reason(&self) -> Option<&str> {
-        self.inner.fallback_reason()
+        match &self.backend {
+            HnsepBackend::StandardOnnx(s) => s.fallback_reason(),
+            HnsepBackend::AeroSepOnnx(state) => state.session.fallback_reason(),
+            HnsepBackend::AeroSepAspm { .. } => None,
+        }
     }
 
     pub fn model_path(&self) -> &Path {
-        self.inner.model_path()
+        match &self.backend {
+            HnsepBackend::StandardOnnx(s) => s.model_path(),
+            HnsepBackend::AeroSepOnnx(state) => state.session.model_path(),
+            HnsepBackend::AeroSepAspm { model_path, .. } => model_path.as_path(),
+        }
     }
 }
 

@@ -33,11 +33,22 @@ impl Default for HnsepCache {
 
 /// Returns sibling `<stem>_hnsep.melos.bin` path (strictly isolated from Hifisampler caches).
 pub fn hnsep_disk_cache_path(in_file: &Path) -> PathBuf {
+    hnsep_disk_cache_path_for_tag(in_file, "")
+}
+
+/// Returns model-isolated sibling `<stem>_hnsep[_<tag>].melos.bin` path so switching HN-SEP
+/// models (`melos` / `fchnsep` / `aerosep` / `vr`) never serves stale caches from another model.
+pub fn hnsep_disk_cache_path_for_tag(in_file: &Path, model_tag: &str) -> PathBuf {
     let stem = in_file
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("audio");
-    in_file.with_file_name(format!("{stem}_hnsep.melos.bin"))
+    let tag = model_tag.trim();
+    if tag.is_empty() {
+        in_file.with_file_name(format!("{stem}_hnsep.melos.bin"))
+    } else {
+        in_file.with_file_name(format!("{stem}_hnsep_{tag}.melos.bin"))
+    }
 }
 
 fn cache_key(path: &Path) -> String {

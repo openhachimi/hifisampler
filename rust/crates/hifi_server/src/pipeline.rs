@@ -1,20 +1,20 @@
 use crate::args::is_null_output;
-use crate::cache_locks::{hnsep_disk_cache_path, HnsepCache};
+use crate::cache_locks::{hnsep_disk_cache_path_for_tag, HnsepCache};
 use crate::config::ServerConfig;
 use crate::incremental_phrase::{
     PhraseIncrementalContext, PhraseVocodeOutcome, PhraseWaveformPatchCache,
 };
 use crate::phrase_mgr::{
     cleanup_legacy_whd_dat, compute_resampler_args_hash, compute_source_sample_id,
-    is_melos_stub_wav, is_sidecar_fresh_for_wav, load_note_sidecar_with_fingerprint,
-    normalize_path_key, note_sidecar_path, save_note_sidecar,
+    hnsep_tag_fingerprint_hash, is_melos_stub_wav, is_sidecar_fresh_for_wav,
+    load_note_sidecar_with_fingerprint, normalize_path_key, note_sidecar_path, save_note_sidecar,
     synthesize_phrase_steps_with_neural_and_incremental, write_stub_wav, NotePrepCache,
     PhraseBatchRequest, PhraseLufsConfig, PhraseNeuralHooks, PhraseRenderResult,
     PhraseSessionStore, PhraseStepKind, PhraseStepRecord, PreparedNote, PreparedTransient,
     SidecarConfigFingerprint, WavtoolStepRequest, MAX_PHRASE_DURATION_MS,
 };
 use crate::resampler::{
-    build_feature_cache_path, OnnxRunner, ResampleEngine, ResampleError, ResampleJob,
+    build_feature_cache_path_with_hnsep_tag, OnnxRunner, ResampleEngine, ResampleError, ResampleJob,
 };
 use crate::stats::{ResampleStats, StatsCollector};
 use crate::vb_profile::VoicebankProfileStore;
@@ -293,18 +293,23 @@ impl RealResampleEngine {
         })
         .map_err(|e| format!("Failed to initialize MelSpectrogram: {e}"))?;
 
-        let (hnsep_n_fft, hnsep_hop) = Path::new(&config.hnsep_model_path)
-            .parent()
-            .map(|d| d.join("config.yaml"))
-            .and_then(|p| fs::read_to_string(p).ok())
-            .and_then(|s| serde_yaml::from_str::<HnsepYamlMeta>(&s).ok())
-            .map(|m| {
-                (
-                    m.n_fft.filter(|&v| v > 0).unwrap_or(config.n_fft),
-                    m.hop_length.filter(|&v| v > 0).unwrap_or(config.hop_size),
-                )
-            })
-            .unwrap_or((config.n_fft, config.hop_size));
+        let (hnsep_n_fft, hnsep_hop) = onnx
+            .hnsep_stft_params()
+            .filter(|&(n_fft, hop)| n_fft > 0 && hop > 0)
+            .unwrap_or_else(|| {
+                Path::new(&config.hnsep_model_path)
+                    .parent()
+                    .map(|d| d.join("config.yaml"))
+                    .and_then(|p| fs::read_to_string(p).ok())
+                    .and_then(|s| serde_yaml::from_str::<HnsepYamlMeta>(&s).ok())
+                    .map(|m| {
+                        (
+                            m.n_fft.filter(|&v| v > 0).unwrap_or(config.n_fft),
+                            m.hop_length.filter(|&v| v > 0).unwrap_or(config.hop_size),
+                        )
+                    })
+                    .unwrap_or((config.n_fft, config.hop_size))
+            });
 
         let hnsep_stft = HnsepStft::new(hnsep_n_fft, hnsep_hop)
             .map_err(|e| format!("Failed to initialize HnsepStft: {e}"))?;
@@ -376,6 +381,7 @@ impl RealResampleEngine {
             n_mels: self.config.n_mels as u32,
             n_fft: self.config.n_fft as u32,
             mode_bits,
+            hnsep_tag_hash: hnsep_tag_fingerprint_hash(self.onnx.hnsep_cache_tag()),
         }
     }
 
@@ -459,7 +465,7 @@ impl RealResampleEngine {
         raw_wave: &[f32],
         force_generate: bool,
     ) -> Result<CachedHnsepResult, ResampleError> {
-        let hnsep_path = hnsep_disk_cache_path(in_file);
+        let hnsep_path = hnsep_disk_cache_path_for_tag(in_file, self.onnx.hnsep_cache_tag());
         let hlock = self.cache_manager.get_lock(&hnsep_path);
         let _hguard = hlock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -473,16 +479,12 @@ impl RealResampleEngine {
                     cache_hit: true,
                 });
             }
-            let prepared = self
-                .hnsep_stft
-                .prepare_input(raw_wave)
-                .map_err(|e| ResampleError::Internal(e.to_string()))?;
-            let mask = self.onnx.run_hnsep_mask(&prepared.tensor)?;
-            let separated = self
-                .hnsep_stft
-                .reconstruct_from_mask(&prepared, mask.view())
-                .map_err(|e| ResampleError::Internal(e.to_string()))?;
-            let harmonic = self.hnsep_cache.save(&hnsep_path, in_file, separated);
+            let sep = self.onnx.separate_hnsep_wave(
+                raw_wave,
+                self.config.sample_rate,
+                &self.hnsep_stft,
+            )?;
+            let harmonic = self.hnsep_cache.save(&hnsep_path, in_file, sep.harmonic);
             return Ok(CachedHnsepResult {
                 harmonic,
                 transient: None,
@@ -503,32 +505,11 @@ impl RealResampleEngine {
             });
         }
 
-        let prepared = self
-            .hnsep_stft
-            .prepare_input_direct(raw_wave)
-            .map_err(|e| ResampleError::Internal(e.to_string()))?;
-        let mask_out = self.onnx.run_hnsep_three_way_masks(&prepared.tensor)?;
-        let harmonic_vec = self
-            .hnsep_stft
-            .reconstruct_from_mask(&prepared, mask_out.mask_harm.view())
-            .map_err(|e| ResampleError::Internal(e.to_string()))?;
-
-        let transient_arc: Option<SharedWave> =
-            if mask_out.trans_gate_max >= hifi_onnx::TRANSIENT_GATE_SKIP_THRESHOLD {
-                if let Some(ref mask_trans) = mask_out.mask_trans {
-                    let tr_vec = self
-                        .hnsep_stft
-                        .reconstruct_from_mask(&prepared, mask_trans.view())
-                        .map_err(|e| ResampleError::Internal(e.to_string()))?;
-                    Some(Arc::new(tr_vec))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-        let harmonic = self.hnsep_cache.save(&hnsep_path, in_file, harmonic_vec);
+        let sep =
+            self.onnx
+                .separate_hnsep_wave(raw_wave, self.config.sample_rate, &self.hnsep_stft)?;
+        let transient_arc: Option<SharedWave> = sep.transient.map(Arc::new);
+        let harmonic = self.hnsep_cache.save(&hnsep_path, in_file, sep.harmonic);
         self.transient_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -595,7 +576,13 @@ impl RealResampleEngine {
         });
         let eff_flags: &UtauFlags = neutral_flags_owned.as_ref().unwrap_or(&job.flags);
 
-        let features_path = build_feature_cache_path(&job.in_file, eff_flags);
+        let hnsep_feature_tag = if Self::needs_hnsep(eff_flags) {
+            self.onnx.hnsep_cache_tag()
+        } else {
+            ""
+        };
+        let features_path =
+            build_feature_cache_path_with_hnsep_tag(&job.in_file, eff_flags, hnsep_feature_tag);
         let force_generate = eff_flags.force_generate();
         let lock = self.cache_manager.get_lock(&features_path);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());

@@ -4,17 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Melos release tag (even minor version, e.g. v0.6.0)'
+        description: 'Melos release tag (even minor version, e.g. v0.6.1)'
         required: true
-        default: 'v0.6.0'
+        default: 'v0.6.1'
       models_tag:
         description: 'Release tag containing pre-packaged melos-*-win64-dml.zip ONNX weights (vocoder + neural, or v0.4.0 base)'
         required: true
-        default: 'v0.6.0'
+        default: 'v0.6.1'
       neural_models_tag:
         description: 'Optional fallback release tag supplying melos-neural-weights-*.zip / melos-*-win64-dml.zip if models_tag lacks melos/neural/'
         required: false
-        default: 'v0.6.0'
+        default: 'v0.6.1'
       platforms:
         description: 'Targets to build (all, unix, or comma-separated ids: win64,macos-arm64,macos-x64,linux-x64,linux-arm64)'
         required: true
@@ -133,7 +133,7 @@ jobs:
                               shutil.copyfileobj(src, f)
           PY
           rm -f models_bundle.zip
-          if [ ! -f "neural/melos-hnsep.onnx" ] || [ ! -f "neural/melos-sustain-coart.onnx" ] || [ ! -f "neural/melos-pitch-formant.onnx" ] || [ ! -f "neural/melos-style-adapter.onnx" ]; then
+          if [ ! -f "neural/melos-hnsep.onnx" ] || [ ! -f "neural/fchnsep_lynx1d_d256.onnx" ] || [ ! -f "neural/melos-sustain-coart.onnx" ] || [ ! -f "neural/melos-pitch-formant.onnx" ] || [ ! -f "neural/melos-style-adapter.onnx" ]; then
             echo "Fetching neural weights from $NEURAL_TAG ..."
             if ! gh release download "$NEURAL_TAG" -p "melos-neural-weights-*.zip" -O neural_bundle.zip --clobber 2>/dev/null; then
               gh release download "$NEURAL_TAG" -p "melos-*-win64-dml.zip" -O neural_bundle.zip --clobber

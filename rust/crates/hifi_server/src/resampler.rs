@@ -25,11 +25,29 @@ impl std::fmt::Display for ResampleError {
 
 /// Build the exact `.melos.bin` feature cache path for `in_file` and `flags`.
 pub fn build_feature_cache_path(in_file: &Path, flags: &UtauFlags) -> PathBuf {
+    build_feature_cache_path_with_hnsep_tag(in_file, flags, "")
+}
+
+/// Build the `.melos.bin` feature cache path, optionally suffixed with an active HN-SEP model tag
+/// so switching HN-SEP models never serves stale separated Mel features from another model.
+pub fn build_feature_cache_path_with_hnsep_tag(
+    in_file: &Path,
+    flags: &UtauFlags,
+    hnsep_tag: &str,
+) -> PathBuf {
     let stem = in_file
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("audio");
-    in_file.with_file_name(flags.feature_cache_filename(stem))
+    let base_name = flags.feature_cache_filename(stem);
+    let tag = hnsep_tag.trim();
+    if tag.is_empty() {
+        in_file.with_file_name(base_name)
+    } else if let Some(prefix) = base_name.strip_suffix(".melos.bin") {
+        in_file.with_file_name(format!("{prefix}_{tag}.melos.bin"))
+    } else {
+        in_file.with_file_name(format!("{base_name}_{tag}"))
+    }
 }
 
 /// Unpacked synthesis arguments passed into `Resampler`.
@@ -160,6 +178,96 @@ pub trait OnnxRunner: Send + Sync {
             trans_gate_max: 0.0,
         })
     }
+    /// Short cache isolation tag for the active HN-SEP model (`""` for default Melos 3-way,
+    /// `"fchnsep"`, `"aerosep_onnx"`, `"aerosep_fp16"`, `"aerosep_q8"`, `"vr"`, etc.).
+    fn hnsep_cache_tag(&self) -> &str {
+        ""
+    }
+
+    /// Optional `(n_fft, hop_length)` from the actually loaded HN-SEP session (used to initialize
+    /// `HnsepStft` accurately even when `hnsep_model` preset points to a different directory).
+    fn hnsep_stft_params(&self) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// Run full waveform HN-SEP separation at `sample_rate`, returning exact-conserved
+    /// `(harmonic, breath, optional transient)`.
+    ///
+    /// Default implementation delegates to 44.1 kHz `HnsepStft` + `run_hnsep_mask` /
+    /// `run_hnsep_three_way_masks` for mock/test runners.
+    fn separate_hnsep_wave(
+        &self,
+        wave: &[f32],
+        _sample_rate: u32,
+        stft: &hifi_dsp::HnsepStft,
+    ) -> Result<hifi_onnx::HnsepSeparation, ResampleError> {
+        if wave.is_empty() {
+            return Ok(hifi_onnx::HnsepSeparation {
+                harmonic: Vec::new(),
+                breath: Vec::new(),
+                transient: None,
+                trans_gate_max: 0.0,
+            });
+        }
+        if !self.hnsep_is_three_way() {
+            let prepared = stft
+                .prepare_input(wave)
+                .map_err(|e| ResampleError::Internal(e.to_string()))?;
+            let mask = self.run_hnsep_mask(&prepared.tensor)?;
+            let harmonic = stft
+                .reconstruct_from_mask(&prepared, mask.view())
+                .map_err(|e| ResampleError::Internal(e.to_string()))?;
+            let breath = wave
+                .iter()
+                .zip(harmonic.iter())
+                .map(|(&y, &h)| y - h)
+                .collect();
+            return Ok(hifi_onnx::HnsepSeparation {
+                harmonic,
+                breath,
+                transient: None,
+                trans_gate_max: 0.0,
+            });
+        }
+        let prepared = stft
+            .prepare_input_direct(wave)
+            .map_err(|e| ResampleError::Internal(e.to_string()))?;
+        let mask_out = self.run_hnsep_three_way_masks(&prepared.tensor)?;
+        let harmonic = stft
+            .reconstruct_from_mask(&prepared, mask_out.mask_harm.view())
+            .map_err(|e| ResampleError::Internal(e.to_string()))?;
+        let transient = if mask_out.trans_gate_max >= hifi_onnx::TRANSIENT_GATE_SKIP_THRESHOLD {
+            if let Some(ref mask_trans) = mask_out.mask_trans {
+                let tr = stft
+                    .reconstruct_from_mask(&prepared, mask_trans.view())
+                    .map_err(|e| ResampleError::Internal(e.to_string()))?;
+                Some(tr)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let breath = if let Some(ref tr) = transient {
+            wave.iter()
+                .zip(harmonic.iter())
+                .zip(tr.iter())
+                .map(|((&y, &h), &t)| y - h - t)
+                .collect()
+        } else {
+            wave.iter()
+                .zip(harmonic.iter())
+                .map(|(&y, &h)| y - h)
+                .collect()
+        };
+        Ok(hifi_onnx::HnsepSeparation {
+            harmonic,
+            breath,
+            transient,
+            trans_gate_max: mask_out.trans_gate_max,
+        })
+    }
+
     fn run_vocoder(
         &self,
         mel_n_mels_by_t: ArrayView2<f32>,

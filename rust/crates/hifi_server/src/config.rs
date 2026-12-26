@@ -83,7 +83,12 @@ pub struct ServerConfig {
     pub fill: usize,
     pub vocoder_path: String,
     pub model_type: String,
+    pub hnsep_model: String,
     pub hnsep_model_path: String,
+    #[doc(hidden)]
+    pub hnsep_model_explicit: bool,
+    #[doc(hidden)]
+    pub hnsep_model_path_explicit: bool,
     pub sustain_coart_path: String,
     pub pitch_formant_path: String,
     pub style_adapter_path: String,
@@ -126,7 +131,10 @@ impl Default for ServerConfig {
             fill: 6,
             vocoder_path: "./pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx".to_string(),
             model_type: "onnx".to_string(),
+            hnsep_model: "melos".to_string(),
             hnsep_model_path: "./neural/melos-hnsep.onnx".to_string(),
+            hnsep_model_explicit: false,
+            hnsep_model_path_explicit: false,
             sustain_coart_path: "./neural/melos-sustain-coart.onnx".to_string(),
             pitch_formant_path: "./neural/melos-pitch-formant.onnx".to_string(),
             style_adapter_path: "./neural/melos-style-adapter.onnx".to_string(),
@@ -177,6 +185,16 @@ impl ServerConfig {
             return Err("Config 'n_fft' must be > 0".into());
         }
         Ok(())
+    }
+
+    /// Resolve the active HN-SEP model preset, preserving backwards compatibility for older
+    /// configs that only set `hnsep_model_path` without specifying `hnsep_model`.
+    pub fn effective_hnsep_preset(&self) -> &str {
+        if !self.hnsep_model_explicit && self.hnsep_model_path_explicit {
+            "custom"
+        } else {
+            self.hnsep_model.as_str()
+        }
     }
 
     pub fn apply_yaml_str(&mut self, yaml_text: &str) -> Result<(), String> {
@@ -239,8 +257,13 @@ impl ServerConfig {
         if let Some(v) = get_str(flat, "model_type") {
             self.model_type = v;
         }
+        if let Some(v) = get_str(flat, "hnsep_model") {
+            self.hnsep_model = v;
+            self.hnsep_model_explicit = true;
+        }
         if let Some(v) = get_str(flat, "hnsep_model_path") {
             self.hnsep_model_path = v;
+            self.hnsep_model_path_explicit = true;
         }
         if let Some(v) = get_str(flat, "sustain_coart_path") {
             self.sustain_coart_path = v;
@@ -476,6 +499,10 @@ pub fn load_server_config(
         let txt = fs::read_to_string(&default_path)
             .map_err(|e| format!("Failed to read '{}': {e}", default_path.display()))?;
         cfg.apply_yaml_str(&txt)?;
+        // Reset explicit override markers from default.yaml so a user config that only sets
+        // legacy `hnsep_model_path` (without `hnsep_model`) is never hijacked by the default preset.
+        cfg.hnsep_model_explicit = false;
+        cfg.hnsep_model_path_explicit = false;
     }
 
     if let Some(custom_path) = explicit_config {
@@ -559,6 +586,61 @@ performance:
             .unwrap();
         assert!(!cfg.transient_restore);
         assert_eq!(cfg.idle_timeout, 120);
+    }
+
+    #[test]
+    fn hnsep_model_preset_and_legacy_path_precedence() {
+        // Default config uses "melos"
+        let def = ServerConfig::default();
+        assert_eq!(def.effective_hnsep_preset(), "melos");
+
+        // Legacy YAML with only `hnsep_model_path` falls back to "custom"
+        let mut legacy = ServerConfig::default();
+        legacy
+            .apply_yaml_str("model:\n  hnsep_model_path: \"./hnsep/vr/model.onnx\"\n")
+            .unwrap();
+        assert_eq!(legacy.effective_hnsep_preset(), "custom");
+
+        // Explicit `hnsep_model` takes precedence even when `hnsep_model_path` is also present
+        let mut preset = ServerConfig::default();
+        preset
+            .apply_yaml_str(
+                "model:\n  hnsep_model: \"fchnsep\"\n  hnsep_model_path: \"./neural/melos-hnsep.onnx\"\n",
+            )
+            .unwrap();
+        assert_eq!(preset.effective_hnsep_preset(), "fchnsep");
+
+        // AeroSep preset
+        let mut aero = ServerConfig::default();
+        aero.apply_yaml_str("model:\n  hnsep_model: \"aerosep\"\n")
+            .unwrap();
+        assert_eq!(aero.effective_hnsep_preset(), "aerosep");
+
+        // Two-file load_server_config: default.yaml sets `hnsep_model: "melos"`, while legacy
+        // user melos-server.yaml only sets `hnsep_model_path` (or "" to disable) -> must honor user!
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join(MELOS_SERVER_DEFAULT_CONFIG_FILE),
+            "model:\n  hnsep_model: \"melos\"\n  hnsep_model_path: \"./neural/melos-hnsep.onnx\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(MELOS_SERVER_CONFIG_FILE),
+            "model:\n  hnsep_model_path: \"./hnsep/vr/model.onnx\"\n",
+        )
+        .unwrap();
+        let loaded_legacy = load_server_config(tmp.path(), None).unwrap();
+        assert_eq!(loaded_legacy.effective_hnsep_preset(), "custom");
+        assert_eq!(loaded_legacy.hnsep_model_path, "./hnsep/vr/model.onnx");
+
+        // User sets explicit preset without editing hnsep_model_path -> must honor preset!
+        fs::write(
+            tmp.path().join(MELOS_SERVER_CONFIG_FILE),
+            "model:\n  hnsep_model: \"fchnsep\"\n",
+        )
+        .unwrap();
+        let loaded_preset = load_server_config(tmp.path(), None).unwrap();
+        assert_eq!(loaded_preset.effective_hnsep_preset(), "fchnsep");
     }
 
     #[test]

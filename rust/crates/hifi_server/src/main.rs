@@ -1,6 +1,6 @@
 use hifi_onnx::{
-    discover_hnsep_path, DevicePreference as OnnxDevicePreference, ExecutionProvider,
-    HnsepMaskOutput, HnsepSession, OnnxError, PitchFormantSession, SessionConfig,
+    discover_hnsep_preset, DevicePreference as OnnxDevicePreference, ExecutionProvider,
+    HnsepMaskOutput, HnsepSeparation, HnsepSession, OnnxError, PitchFormantSession, SessionConfig,
     StyleAdapterSession, SustainCoartSession, VocoderSession, DEFAULT_HNSEP_ONNX_PATHS,
     DEFAULT_PITCH_FORMANT_ONNX_PATHS, DEFAULT_STYLE_ADAPTER_ONNX_PATHS,
     DEFAULT_SUSTAIN_COART_ONNX_PATHS, DEFAULT_VOCODER_ONNX_PATH,
@@ -25,7 +25,8 @@ struct RealOnnxRunner {
     cpu_session_cfg: SessionConfig,
     server_root: PathBuf,
     vocoder_path: String,
-    hnsep_model_path: String,
+    hnsep_cache_tag: String,
+    hnsep_stft_params: Option<(usize, usize)>,
     sustain_coart_path: String,
     pitch_formant_path: String,
     style_adapter_path: String,
@@ -92,20 +93,40 @@ impl RealOnnxRunner {
             t0.elapsed().as_secs_f64() * 1000.0
         );
 
-        let hnsep = match discover_hnsep_path(server_root, &cfg.hnsep_model_path) {
-            Ok(None) => None,
+        let hnsep_preset = cfg.effective_hnsep_preset();
+        let is_auto_or_custom = matches!(
+            hnsep_preset.trim().to_ascii_lowercase().as_str(),
+            "" | "auto" | "custom"
+        );
+        let hnsep = match discover_hnsep_preset(server_root, hnsep_preset, &cfg.hnsep_model_path) {
+            Ok(None) => {
+                tracing::info!("HN-SEP disabled (hnsep_model='{hnsep_preset}')");
+                None
+            }
             Ok(Some(resolved_path)) => {
                 let t_hnsep = Instant::now();
-                let mut sep = HnsepSession::load_with_config(&resolved_path, &hnsep_session_cfg)
-                    .or_else(|_| {
-                        load_session_with_fallbacks(
-                            "HN-SEP",
-                            server_root,
-                            &cfg.hnsep_model_path,
-                            DEFAULT_HNSEP_ONNX_PATHS,
-                            |p| HnsepSession::load_with_config(p, &hnsep_session_cfg),
-                        )
-                    })?;
+                let mut sep = if is_auto_or_custom {
+                    HnsepSession::load_with_config(&resolved_path, &hnsep_session_cfg).or_else(
+                        |_| {
+                            load_session_with_fallbacks(
+                                "HN-SEP",
+                                server_root,
+                                &cfg.hnsep_model_path,
+                                DEFAULT_HNSEP_ONNX_PATHS,
+                                |p| HnsepSession::load_with_config(p, &hnsep_session_cfg),
+                            )
+                        },
+                    )?
+                } else {
+                    HnsepSession::load_with_config(&resolved_path, &hnsep_session_cfg).map_err(
+                        |e| {
+                            format!(
+                                "Failed to load HN-SEP preset '{hnsep_preset}' from '{}': {e}",
+                                resolved_path.display()
+                            )
+                        },
+                    )?
+                };
                 if let Some(reason) = sep.fallback_reason() {
                     tracing::warn!("HN-SEP EP fallback: {reason}");
                 }
@@ -116,13 +137,10 @@ impl RealOnnxRunner {
                             sep.execution_provider()
                         );
                         sep = HnsepSession::load_with_config(&resolved_path, &cpu_session_cfg)
-                            .or_else(|_| {
-                                load_session_with_fallbacks(
-                                    "HN-SEP (CPU fallback)",
-                                    server_root,
-                                    &cfg.hnsep_model_path,
-                                    DEFAULT_HNSEP_ONNX_PATHS,
-                                    |p| HnsepSession::load_with_config(p, &cpu_session_cfg),
+                            .map_err(|e| {
+                                format!(
+                                    "Failed to load HN-SEP '{}' on CPU fallback: {e}",
+                                    resolved_path.display()
                                 )
                             })?;
                         sep.warmup()
@@ -132,9 +150,11 @@ impl RealOnnxRunner {
                     }
                 }
                 tracing::info!(
-                    "Loaded HN-SEP '{}' ({:?}) on {} (gpu={}, {:.1}ms)",
+                    "Loaded HN-SEP '{}' (preset='{}', kind={:?}, cache_tag='{}') on {} (gpu={}, {:.1}ms)",
                     sep.model_path().display(),
+                    hnsep_preset,
                     sep.model_kind(),
+                    sep.cache_tag(),
                     sep.execution_provider(),
                     sep.is_gpu_ep(),
                     t_hnsep.elapsed().as_secs_f64() * 1000.0
@@ -142,8 +162,15 @@ impl RealOnnxRunner {
                 Some(sep)
             }
             Err(err) => {
+                let extra_hint = if hnsep_preset.eq_ignore_ascii_case("aerosep")
+                    || hnsep_preset.eq_ignore_ascii_case("aero")
+                {
+                    " (AeroSep weights are not bundled due to GTSinger non-commercial license; download aerosep_48k.onnx or aerosep_48k_q8.aspm / aerosep_48k_fp16.aspm from https://github.com/KCKT0112/AeroSep/releases and place it under ./neural/)"
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "Failed to discover HN-SEP model for '{}': {err}",
+                    "Failed to discover HN-SEP model for preset='{hnsep_preset}' path='{}': {err}{extra_hint}",
                     cfg.hnsep_model_path
                 ));
             }
@@ -211,6 +238,14 @@ impl RealOnnxRunner {
                 .as_ref()
                 .is_some_and(|s| matches!(s.execution_provider(), ExecutionProvider::DirectMl));
 
+        let hnsep_cache_tag = hnsep
+            .as_ref()
+            .map(|h| h.cache_tag().to_string())
+            .unwrap_or_default();
+        let hnsep_stft_params = hnsep
+            .as_ref()
+            .map(|h| (h.config().n_fft, h.config().hop_length));
+
         Ok((
             Self {
                 vocoder: RwLock::new(vocoder),
@@ -221,7 +256,8 @@ impl RealOnnxRunner {
                 cpu_session_cfg,
                 server_root: server_root.to_path_buf(),
                 vocoder_path: cfg.vocoder_path.clone(),
-                hnsep_model_path: cfg.hnsep_model_path.clone(),
+                hnsep_cache_tag,
+                hnsep_stft_params,
                 sustain_coart_path: cfg.sustain_coart_path.clone(),
                 pitch_formant_path: cfg.pitch_formant_path.clone(),
                 style_adapter_path: cfg.style_adapter_path.clone(),
@@ -287,18 +323,7 @@ impl OnnxRunner for RealOnnxRunner {
                         let cpu_path = wguard.model_path().to_path_buf();
                         let cpu_sep =
                             HnsepSession::load_with_config(&cpu_path, &self.cpu_session_cfg)
-                                .or_else(|_| {
-                                    load_session_with_fallbacks(
-                                        "HN-SEP (runtime CPU fallback)",
-                                        &self.server_root,
-                                        &self.hnsep_model_path,
-                                        DEFAULT_HNSEP_ONNX_PATHS,
-                                        |p| {
-                                            HnsepSession::load_with_config(p, &self.cpu_session_cfg)
-                                        },
-                                    )
-                                })
-                                .map_err(ResampleError::Internal)?;
+                                .map_err(|e| ResampleError::Internal(e.to_string()))?;
                         let _ = cpu_sep.warmup();
                         *wguard = cpu_sep;
                     }
@@ -312,6 +337,65 @@ impl OnnxRunner for RealOnnxRunner {
             }
             Err(err) => Err(ResampleError::Internal(format!(
                 "HN-SEP inference failed: {err}"
+            ))),
+        }
+    }
+
+    fn hnsep_cache_tag(&self) -> &str {
+        self.hnsep_cache_tag.as_str()
+    }
+
+    fn hnsep_stft_params(&self) -> Option<(usize, usize)> {
+        self.hnsep_stft_params
+    }
+
+    fn separate_hnsep_wave(
+        &self,
+        wave: &[f32],
+        sample_rate: u32,
+        stft: &hifi_dsp::HnsepStft,
+    ) -> Result<HnsepSeparation, ResampleError> {
+        let Some(hnsep_lock) = self.hnsep.as_ref() else {
+            return Err(ResampleError::Internal(
+                "HN-SEP model is disabled or unavailable".into(),
+            ));
+        };
+        let (first_res, was_gpu) = {
+            let guard = hnsep_lock.read().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.separate_three_way_with_stft_sr(wave, sample_rate, stft),
+                guard.is_gpu_ep(),
+            )
+        };
+        match first_res {
+            Ok(sep) => Ok(sep),
+            Err(err) if was_gpu => {
+                {
+                    let mut wguard = hnsep_lock.write().unwrap_or_else(|e| e.into_inner());
+                    if wguard.is_gpu_ep() {
+                        tracing::warn!(
+                            "HN-SEP runtime separation failed on {} ({err}); hot-swapping to CPUExecutionProvider and retrying",
+                            wguard.execution_provider()
+                        );
+                        let cpu_path = wguard.model_path().to_path_buf();
+                        let cpu_sep =
+                            HnsepSession::load_with_config(&cpu_path, &self.cpu_session_cfg)
+                                .map_err(|e| ResampleError::Internal(e.to_string()))?;
+                        let _ = cpu_sep.warmup();
+                        *wguard = cpu_sep;
+                    }
+                }
+                let guard = hnsep_lock.read().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .separate_three_way_with_stft_sr(wave, sample_rate, stft)
+                    .map_err(|e| {
+                        ResampleError::Internal(format!(
+                            "HN-SEP separation failed after CPU fallback: {e}"
+                        ))
+                    })
+            }
+            Err(err) => Err(ResampleError::Internal(format!(
+                "HN-SEP separation failed: {err}"
             ))),
         }
     }

@@ -633,3 +633,221 @@ fn neural_sustain_coart_and_style_adapter_sessions_run_when_onnx_available() {
         assert!(pf_long.iter().all(|v| v.is_finite()));
     }
 }
+
+fn read_pcm16_wav_mono(path: &Path) -> Vec<f32> {
+    let bytes = std::fs::read(path).expect("read wav");
+    // Find "data" chunk
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let tag = &bytes[pos..pos + 4];
+        let sz = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if tag == b"data" {
+            let slice = &bytes[pos..(pos + sz).min(bytes.len())];
+            return slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c) as f32 / 32768.0)
+                .collect();
+        }
+        pos += sz + (sz & 1);
+    }
+    panic!("No data chunk in {}", path.display());
+}
+
+fn snr_db(est: &[f32], ref_sig: &[f32]) -> f64 {
+    let n = est.len().min(ref_sig.len());
+    let mut num = 0.0f64;
+    let mut den = 0.0f64;
+    for i in 0..n {
+        let r = ref_sig[i] as f64;
+        let d = (est[i] as f64) - r;
+        num += r * r;
+        den += d * d;
+    }
+    10.0 * ((num + 1e-12) / (den + 1e-12)).log10()
+}
+
+#[test]
+fn multi_hnsep_presets_conservation_and_numerical_parity() {
+    let root = workspace_root();
+
+    // 1. Preset discovery checks
+    assert!(hifi_onnx::discover_hnsep_preset(&root, "off", "")
+        .unwrap()
+        .is_none());
+    let melos_p = hifi_onnx::discover_hnsep_preset(&root, "melos", "")
+        .unwrap()
+        .expect("melos-hnsep.onnx");
+    assert!(melos_p.ends_with("melos-hnsep.onnx"));
+
+    let fch_p = root.join("neural/fchnsep_lynx1d_d256.onnx");
+    if fch_p.is_file() {
+        let found = hifi_onnx::discover_hnsep_preset(&root, "fchnsep", "")
+            .unwrap()
+            .expect("fchnsep");
+        assert_eq!(found, fch_p);
+    }
+
+    // Test waveform: prefer real 6.5s UTAU sibilant recording if present, else synthetic voice
+    let real_wav_path =
+        root.join("TestResults/vocal_fry_demo/isolated_vb_cache/F#3__ささすぃさすせさ.wav");
+    let wave: Vec<f32> = if real_wav_path.is_file() {
+        read_pcm16_wav_mono(&real_wav_path)
+    } else {
+        (0..44_100)
+            .map(|i| {
+                let t = i as f32 / 44_100.0;
+                0.3 * (2.0 * std::f32::consts::PI * 261.63 * t).sin()
+                    + 0.15 * (2.0 * std::f32::consts::PI * 523.26 * t).sin()
+            })
+            .collect()
+    };
+
+    let cpu_cfg = hifi_onnx::SessionConfig::with_device(DevicePreference::Cpu);
+
+    // 2. Melos 3-way
+    let melos_sess = HnsepSession::load_with_config(&melos_p, &cpu_cfg).unwrap();
+    assert_eq!(
+        melos_sess.model_kind(),
+        hifi_onnx::HnsepModelKind::MelosThreeWay
+    );
+    assert_eq!(melos_sess.cache_tag(), "");
+    let t0 = std::time::Instant::now();
+    let sep_m = melos_sess.separate_three_way_sr(&wave, 44_100).unwrap();
+    let melos_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let max_err_m = wave
+        .iter()
+        .enumerate()
+        .map(|(i, &y)| {
+            let tr = sep_m.transient.as_deref().map_or(0.0, |t| t[i]);
+            (y - (sep_m.harmonic[i] + sep_m.breath[i] + tr)).abs()
+        })
+        .fold(0.0f32, f32::max);
+    assert!(max_err_m < 1e-5, "melos conservation err={max_err_m}");
+    eprintln!(
+        "[multi_hnsep] melos_v060 ({:.2}s): {:.1} ms, cons_err={:.2e}",
+        wave.len() as f64 / 44100.0,
+        melos_ms,
+        max_err_m
+    );
+
+    // 3. FCHnsep Lynx1D d256
+    if fch_p.is_file() {
+        let fch_sess = HnsepSession::load_with_config(&fch_p, &cpu_cfg).unwrap();
+        assert_eq!(fch_sess.model_kind(), hifi_onnx::HnsepModelKind::FchTwoWay);
+        assert_eq!(fch_sess.cache_tag(), "fchnsep");
+        assert!(!fch_sess.requires_32hop_padding());
+        fch_sess.warmup().unwrap();
+        let t0 = std::time::Instant::now();
+        let sep_f = fch_sess.separate_three_way_sr(&wave, 44_100).unwrap();
+        let fch_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let max_err_f = wave
+            .iter()
+            .zip(sep_f.harmonic.iter())
+            .zip(sep_f.breath.iter())
+            .map(|((&y, &h), &b)| (y - (h + b)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err_f < 1e-5, "fchnsep conservation err={max_err_f}");
+        eprintln!(
+            "[multi_hnsep] fchnsep_d256 ({:.2}s): {:.1} ms, cons_err={:.2e}",
+            wave.len() as f64 / 44100.0,
+            fch_ms,
+            max_err_f
+        );
+    }
+
+    // 4. Optional AeroSep ONNX + FP16 ASPM + Q8 ASPM parity checks (when present via env or neural/)
+    let aero_dir = std::env::var("AEROSEP_TEST_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| root.join("neural"));
+    let aero_onnx = aero_dir.join("aerosep_48k.onnx");
+    let aero_fp16 = aero_dir.join("aerosep_48k_fp16.aspm");
+    let aero_q8 = aero_dir.join("aerosep_48k_q8.aspm");
+    let short_wave = &wave[..wave.len().min(44_100 * 3)];
+
+    let mut onnx_harm: Option<Vec<f32>> = None;
+    let mut onnx_harm_short: Option<Vec<f32>> = None;
+    if aero_onnx.is_file() {
+        let sess = HnsepSession::load_with_config(&aero_onnx, &cpu_cfg).unwrap();
+        assert_eq!(sess.model_kind(), hifi_onnx::HnsepModelKind::AeroSepOnnx);
+        assert_eq!(sess.cache_tag(), "aerosep_onnx");
+        sess.warmup().unwrap();
+        let t0 = std::time::Instant::now();
+        let sep = sess.separate_three_way_sr(&wave, 44_100).unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let sep_s = sess.separate_three_way_sr(short_wave, 44_100).unwrap();
+        let max_err = wave
+            .iter()
+            .zip(sep.harmonic.iter())
+            .zip(sep.breath.iter())
+            .map(|((&y, &h), &b)| (y - (h + b)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-5, "aerosep_onnx conservation err={max_err}");
+        eprintln!(
+            "[multi_hnsep] aerosep_onnx ({:.2}s): {:.1} ms, cons_err={:.2e}",
+            wave.len() as f64 / 44100.0,
+            ms,
+            max_err
+        );
+        onnx_harm = Some(sep.harmonic);
+        onnx_harm_short = Some(sep_s.harmonic);
+    }
+
+    // 5. Optional parity check against Python AeroSep ONNX reference WAV (when present)
+    let py_aero_ref = aero_dir.join("audition_wavs/F#3__ささすぃさすせさ_aerosep_harm.wav");
+    if py_aero_ref.is_file() {
+        if let Some(ref rust_h) = onnx_harm {
+            let py_h = read_pcm16_wav_mono(&py_aero_ref);
+            let s = snr_db(rust_h, &py_h);
+            eprintln!("[multi_hnsep] Rust AeroSepOnnx vs Python eval_aerosep.py: SNR={s:.2} dB");
+            assert!(
+                s >= 40.0,
+                "Rust vs Python AeroSepOnnx SNR too low: {s:.2} dB"
+            );
+        }
+    }
+
+    for (label, path, expected_tag, min_snr_short) in [
+        ("aerosep_fp16_aspm", &aero_fp16, "aerosep_fp16", 55.0_f64),
+        ("aerosep_q8_aspm", &aero_q8, "aerosep_q8", 48.0_f64),
+    ] {
+        if path.is_file() {
+            let sess = HnsepSession::load_with_config(path, &cpu_cfg).unwrap();
+            assert_eq!(sess.model_kind(), hifi_onnx::HnsepModelKind::AeroSepAspm);
+            assert_eq!(sess.cache_tag(), expected_tag);
+            assert!(!sess.is_gpu_ep());
+            sess.warmup().unwrap();
+            let t0 = std::time::Instant::now();
+            let sep = sess.separate_three_way_sr(&wave, 44_100).unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let sep_s = sess.separate_three_way_sr(short_wave, 44_100).unwrap();
+            let max_err = wave
+                .iter()
+                .zip(sep.harmonic.iter())
+                .zip(sep.breath.iter())
+                .map(|((&y, &h), &b)| (y - (h + b)).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 1e-5, "{label} conservation err={max_err}");
+            let s_short = onnx_harm_short
+                .as_ref()
+                .map(|r| snr_db(&sep_s.harmonic, r))
+                .unwrap_or(99.0);
+            let s_full = onnx_harm
+                .as_ref()
+                .map(|r| snr_db(&sep.harmonic, r))
+                .unwrap_or(99.0);
+            eprintln!(
+                "[multi_hnsep] {label} ({:.2}s): {:.1} ms, cons_err={:.2e}, SNR_3s={s_short:.2} dB, SNR_6.5s={s_full:.2} dB",
+                wave.len() as f64 / 44100.0,
+                ms,
+                max_err
+            );
+            assert!(
+                s_short >= min_snr_short,
+                "{label} 3s single-chunk vs aerosep_onnx SNR too low: {s_short:.2} dB < {min_snr_short} dB"
+            );
+        }
+    }
+}

@@ -351,6 +351,10 @@ def populate_common_binaries(
     writer.add_file(repo_root / "README.md", f"{prefix}/README.md")
     writer.add_file(repo_root / "README_zh_cn.md", f"{prefix}/README_zh_cn.md")
     writer.add_file(repo_root / "hnsep" / "LICENSE", f"{prefix}/hnsep/LICENSE")
+    for extra_lic in ("LICENSE.fchnsep", "LICENSE.aerosep"):
+        lic_p = repo_root / "hnsep" / extra_lic
+        if lic_p.is_file():
+            writer.add_file(lic_p, f"{prefix}/hnsep/{extra_lic}")
     writer.add_text(
         make_aio_config_yaml(repo_root, version_num, str(meta["config_label"])),
         f"{prefix}/melos-server.default.yaml",
@@ -402,10 +406,14 @@ def assert_clean_archive(archive_path: Path, meta: dict[str, object], expect_mod
     os_kind = str(meta["os_kind"])
     if not expect_models:
         if any(
-            n.endswith(".onnx") or n.endswith(".dll") or n.endswith(".dylib") or ".so" in Path(n).name
+            n.endswith(".onnx")
+            or n.endswith(".aspm")
+            or n.endswith(".dll")
+            or n.endswith(".dylib")
+            or ".so" in Path(n).name
             for n in names
         ):
-            raise AssertionError(f"{archive_path.name} unexpectedly contains ONNX weights or shared libraries")
+            raise AssertionError(f"{archive_path.name} unexpectedly contains model weights or shared libraries")
         return names
 
     bins = tuple(meta["bins"])  # type: ignore[arg-type]
@@ -422,7 +430,10 @@ def assert_clean_archive(archive_path: Path, meta: dict[str, object], expect_mod
         "melos/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/NOTICE.zh-CN.txt",
         "melos/pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/STATEMENTS.txt",
         "melos/hnsep/LICENSE",
+        "melos/hnsep/LICENSE.fchnsep",
+        "melos/hnsep/LICENSE.aerosep",
         "melos/neural/melos-hnsep.onnx",
+        "melos/neural/fchnsep_lynx1d_d256.onnx",
         "melos/neural/melos-sustain-coart.onnx",
         "melos/neural/melos-pitch-formant.onnx",
         "melos/neural/melos-style-adapter.onnx",
@@ -506,6 +517,7 @@ def build_archives(
 
             for neural_name in (
                 "melos-hnsep.onnx",
+                "fchnsep_lynx1d_d256.onnx",
                 "melos-sustain-coart.onnx",
                 "melos-pitch-formant.onnx",
                 "melos-style-adapter.onnx",

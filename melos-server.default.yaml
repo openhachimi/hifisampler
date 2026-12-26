@@ -1,11 +1,18 @@
 # Melos Default Server Configuration
 # Copy melos-server.default.yaml -> melos-server.yaml to customize settings (upgrade-safe).
-version: 0.6.0
+version: 0.6.1
 
 model:
   vocoder_path: "./pc_nsf_hifigan_44.1k_hop512_128bin_2025.02/model.onnx"
   model_type: "onnx"
-  # Auto-prefers neural/melos-hnsep.onnx when installed, falling back to hnsep/vr/model.onnx ("" disables HN-SEP)
+  # Harmonic / breath separation model preset:
+  #   "melos"   - Default 3-way separator (Apache-2.0, harmonic + breath + plosive transient)
+  #   "fchnsep" - Lightweight ultra-fast 2-way separator (FCHnsep Lynx1D d256, ~20x faster on CPU)
+  #   "aerosep" - Balanced 48 kHz 2-way separator (auto-loads neural/aerosep_48k.onnx or .aspm if installed)
+  #   "vr"      - Legacy CascadedNet (hnsep/vr/model.onnx)
+  #   "off"     - Disable HN-SEP separation
+  #   "custom"  - Load explicit hnsep_model_path below (.onnx or .aspm)
+  hnsep_model: "melos"
   hnsep_model_path: "./neural/melos-hnsep.onnx"
   sustain_coart_path: "./neural/melos-sustain-coart.onnx"
   pitch_formant_path: "./neural/melos-pitch-formant.onnx"

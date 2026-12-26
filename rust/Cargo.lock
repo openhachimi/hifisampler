@@ -237,7 +237,7 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
 name = "hifi_bench"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "hifi_core",
  "hifi_dsp",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "hifi_client"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "approx",
  "hifi_core",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "hifi_core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "approx",
  "bytemuck",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "hifi_dsp"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "approx",
  "hifi_core",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "hifi_effects"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "approx",
  "hifi_dsp",
@@ -303,14 +303,14 @@ dependencies = [
 
 [[package]]
 name = "hifi_ivaldi"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "ivaldi-build",
 ]
 
 [[package]]
 name = "hifi_lufs"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "approx",
  "hifi_ivaldi",
@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "hifi_onnx"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "approx",
  "hifi_dsp",
@@ -327,6 +327,9 @@ dependencies = [
  "log",
  "ndarray",
  "once_cell",
+ "realfft",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "windows-sys",
@@ -334,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "hifi_server"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "approx",
  "axum",

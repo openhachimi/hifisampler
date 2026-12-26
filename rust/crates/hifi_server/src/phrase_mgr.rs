@@ -55,9 +55,14 @@ pub struct SidecarConfigFingerprint {
     pub origin_hop_size: u32,
     pub n_mels: u32,
     pub n_fft: u32,
-    /// Active engine mode bitmask (`bit0=loop_mode_cfg, bit1=neural_sustain, bit2=neural_style`)
+    /// Active engine mode bitmask (`bit0=loop_mode_cfg, bit1=neural_sustain, bit2=neural_style,
+    /// bit3=neural_pitch_formant, bit4=intra_vb_anchor, bit5=transient_restore`, max 7 bits)
     /// stored in `flags_buf[3] >> 1` so toggling modes automatically invalidates stale sidecars.
     pub mode_bits: u8,
+    /// FNV-1a 32-bit hash of the active HN-SEP cache tag (`0` for default Melos 3-way `""`),
+    /// stored in the trailing extension block so switching HN-SEP models invalidates stale sidecars
+    /// without breaking 7-bit `mode_bits` or v0.6.0 default-model sidecar compatibility.
+    pub hnsep_tag_hash: u32,
 }
 
 impl Default for SidecarConfigFingerprint {
@@ -69,7 +74,26 @@ impl Default for SidecarConfigFingerprint {
             n_mels: 128,
             n_fft: 2048,
             mode_bits: 0,
+            hnsep_tag_hash: 0,
         }
+    }
+}
+
+/// Deterministic FNV-1a 32-bit hash for HN-SEP cache tags (`""` maps to `0` for v0.6.0 parity).
+pub fn hnsep_tag_fingerprint_hash(tag: &str) -> u32 {
+    let t = tag.trim();
+    if t.is_empty() {
+        return 0;
+    }
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in t.as_bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    if h == 0 {
+        1
+    } else {
+        h
     }
 }
 
@@ -434,6 +458,7 @@ pub fn save_note_sidecar(path: &Path, note: &PreparedNote) -> Result<(), Sidecar
         w.write_all(&note.gender_ctrl.to_le_bytes())?;
         w.write_all(&note.hd.clamp(-100, 100).to_le_bytes())?;
         w.write_all(&note.source_id.to_le_bytes())?;
+        w.write_all(&note.fingerprint.hnsep_tag_hash.to_le_bytes())?;
         w.flush()?;
     }
 
@@ -473,6 +498,7 @@ pub fn load_note_sidecar_with_fingerprint(
         n_mels: read_u32_le(&mut r)?,
         n_fft: read_u32_le(&mut r)?,
         mode_bits: 0,
+        hnsep_tag_hash: 0,
     };
 
     let n_mels = read_u32_le(&mut r)? as usize;
@@ -521,7 +547,13 @@ pub fn load_note_sidecar_with_fingerprint(
     let has_v03_meta = (flags_buf[3] & 1) != 0;
     fingerprint.mode_bits = (flags_buf[3] >> 1) & 0x7F;
     if let Some(exp) = expected_fp {
-        if fingerprint != exp {
+        let header_match = fingerprint.sample_rate == exp.sample_rate
+            && fingerprint.hop_size == exp.hop_size
+            && fingerprint.origin_hop_size == exp.origin_hop_size
+            && fingerprint.n_mels == exp.n_mels
+            && fingerprint.n_fft == exp.n_fft
+            && fingerprint.mode_bits == exp.mode_bits;
+        if !header_match {
             return Err(SidecarError::Invalid(format!(
                 "Sidecar acoustic fingerprint {:?} does not match server config {:?}",
                 fingerprint, exp
@@ -655,6 +687,12 @@ pub fn load_note_sidecar_with_fingerprint(
         } else {
             0
         };
+        let hnsep_hash = if file_len >= expected_bytes.saturating_add(20) {
+            read_u32_le(&mut r).unwrap_or(0)
+        } else {
+            0
+        };
+        fingerprint.hnsep_tag_hash = hnsep_hash;
         let sus = (sus_raw >= 0.0).then_some(sus_raw);
         (sc, g_ctrl, a_s, a_e, sus, hd_val, src_id)
     } else {
@@ -668,6 +706,15 @@ pub fn load_note_sidecar_with_fingerprint(
             0,
         )
     };
+
+    if let Some(exp) = expected_fp {
+        if fingerprint != exp {
+            return Err(SidecarError::Invalid(format!(
+                "Sidecar acoustic fingerprint {:?} does not match server config {:?}",
+                fingerprint, exp
+            )));
+        }
+    }
 
     Ok(Some(PreparedNote {
         mel_render: Arc::new(mel_render),
