@@ -410,20 +410,40 @@ enum HnsepBackend {
     },
 }
 
-/// Inference session for harmonic-noise / plosive-transient separation.
-///
-/// Auto-detects at model load time:
-/// - **Legacy 1-output** `hnsep/vr/model.onnx` (`input -> output`): preserves `32 * hop` padding
-///   and 2-way `y_harm / y_breath` separation bit-compatibly.
-/// - **Lightweight 1-output** `fchnsep_lynx1d_d256.onnx` (`input -> output`): stride-1 44.1 kHz
-///   2-way separation without `32 * hop` padding.
-/// - **Route A 3-output** `neural/melos-hnsep.onnx` (`input -> output, mask_trans, trans_gate`):
-///   skips `32 * hop` padding (edge-padding only when `T < 8`), and skips transient ISTFT
-///   completely when `trans_gate_max < 0.08`.
-/// - **AeroSep 48 kHz ONNX** (`spec_re, spec_im, f0_100hz -> mask_re, mask_im`): resamples to
-///   48 kHz, runs AeroSep STFT (`n_fft=2048, hop=480, win=1920`), and resamples back with exact
-///   waveform conservation `breath = wave - harmonic`.
-/// - **AeroSep 48 kHz Pure-Rust `.aspm`** (`FP16` / `Q8_0`): zero ONNX Runtime dependency.
+/// Legacy `v0.6.0` / `v0.6.1` shipped `melos-hnsep.onnx` exact byte size (preserves `""` cache tag
+/// for existing `v0.6.0` caches while automatically isolating `v0.6.2+` / updated weights).
+const LEGACY_V060_MELOS_HNSEP_BYTES: u64 = 9_957_304;
+
+/// Maximum direct waveform length (`12s` @ 44.1 kHz) for `MelosThreeWay` before automatic
+/// chunked overlap-add prevents DirectML VRAM spikes on long 20–30s VCV voicebanks.
+const MELOS_THREE_WAY_MAX_DIRECT_SAMPLES: usize = 12 * 44_100;
+const MELOS_THREE_WAY_CHUNK_SAMPLES: usize = 8 * 44_100;
+const MELOS_THREE_WAY_OVERLAP_SAMPLES: usize = 44_100 / 2;
+
+fn file_content_fingerprint(path: &Path) -> Option<(u64, u32)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &len.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    let folded = ((h >> 32) as u32) ^ (h as u32);
+    Some((len, folded))
+}
+
 fn compute_hnsep_cache_tag(
     kind: HnsepModelKind,
     model_path: &Path,
@@ -436,7 +456,13 @@ fn compute_hnsep_cache_tag(
         .to_ascii_lowercase();
     match kind {
         HnsepModelKind::MelosThreeWay => {
-            if fname.starts_with("melos-hnsep") || fname.starts_with("melos_hnsep") {
+            if let Some((len, fp)) = file_content_fingerprint(model_path) {
+                if fname == "melos-hnsep.onnx" && len == LEGACY_V060_MELOS_HNSEP_BYTES {
+                    String::new()
+                } else {
+                    format!("melos_{fp:08x}")
+                }
+            } else if fname.starts_with("melos-hnsep") || fname.starts_with("melos_hnsep") {
                 String::new()
             } else {
                 format!("melos_{:08x}", fnv1a32(fname.as_bytes()))
@@ -486,6 +512,20 @@ fn fnv1a32(bytes: &[u8]) -> u32 {
     h
 }
 
+/// Inference session for harmonic-noise / plosive-transient separation.
+///
+/// Auto-detects at model load time:
+/// - **Legacy 1-output** `hnsep/vr/model.onnx` (`input -> output`): preserves `32 * hop` padding
+///   and 2-way `y_harm / y_breath` separation bit-compatibly.
+/// - **Lightweight 1-output** `fchnsep_lynx1d_d256.onnx` (`input -> output`): stride-1 44.1 kHz
+///   2-way separation without `32 * hop` padding.
+/// - **Route A 3-output** `neural/melos-hnsep.onnx` (`input -> output, mask_trans, trans_gate`):
+///   skips `32 * hop` padding (edge-padding only when `T < 8`), and skips transient ISTFT
+///   completely when `trans_gate_max < 0.08`.
+/// - **AeroSep 48 kHz ONNX** (`spec_re, spec_im, f0_100hz -> mask_re, mask_im`): resamples to
+///   48 kHz, runs AeroSep STFT (`n_fft=2048, hop=480, win=1920`), and resamples back with exact
+///   waveform conservation `breath = wave - harmonic`.
+/// - **AeroSep 48 kHz Pure-Rust `.aspm`** (`FP16` / `Q8_0`): zero ONNX Runtime dependency.
 pub struct HnsepSession {
     backend: HnsepBackend,
     config: HnsepConfig,
@@ -1065,6 +1105,21 @@ impl HnsepSession {
             return self.separate_aerosep_at_sr(wave, sample_rate);
         }
 
+        // Prevent DirectML VRAM spikes on long 15–30s VCV voicebank recordings via chunked OLA.
+        if self.model_kind == HnsepModelKind::MelosThreeWay
+            && wave.len() > MELOS_THREE_WAY_MAX_DIRECT_SAMPLES
+        {
+            return self.separate_three_way_chunked_ola(wave, stft);
+        }
+
+        self.separate_three_way_single_chunk(wave, stft)
+    }
+
+    fn separate_three_way_single_chunk(
+        &self,
+        wave: &[f32],
+        stft: &HnsepStft,
+    ) -> Result<HnsepSeparation, OnnxError> {
         let prepared = match self.model_kind {
             HnsepModelKind::LegacyTwoWay => stft.prepare_input(wave),
             HnsepModelKind::FchTwoWay | HnsepModelKind::MelosThreeWay => {
@@ -1118,6 +1173,87 @@ impl HnsepSession {
             breath,
             transient,
             trans_gate_max: mask_out.trans_gate_max,
+        })
+    }
+
+    /// Bounded-VRAM overlap-add separation for long (`>12s`) `MelosThreeWay` recordings with
+    /// exact sample-level waveform conservation (`harmonic + breath + transient == wave`).
+    fn separate_three_way_chunked_ola(
+        &self,
+        wave: &[f32],
+        stft: &HnsepStft,
+    ) -> Result<HnsepSeparation, OnnxError> {
+        let total = wave.len();
+        let chunk = MELOS_THREE_WAY_CHUNK_SAMPLES;
+        let overlap = MELOS_THREE_WAY_OVERLAP_SAMPLES.min(chunk / 2);
+        let step = chunk - overlap;
+
+        let mut h_acc = vec![0.0f32; total];
+        let mut t_acc = vec![0.0f32; total];
+        let mut w_acc = vec![0.0f32; total];
+        let mut any_trans = false;
+        let mut max_gate = 0.0f32;
+
+        let mut pos = 0usize;
+        while pos < total {
+            let end = (pos + chunk).min(total);
+            let seg = self.separate_three_way_single_chunk(&wave[pos..end], stft)?;
+            let seg_len = seg.harmonic.len();
+            max_gate = max_gate.max(seg.trans_gate_max);
+            if seg.transient.is_some() {
+                any_trans = true;
+            }
+            for i in 0..seg_len {
+                let mut w = 1.0f32;
+                if pos > 0 && overlap > 0 && i < overlap && seg_len >= overlap {
+                    w = (i as f32) / ((overlap - 1).max(1) as f32);
+                }
+                if end < total && overlap > 0 && i + overlap >= seg_len && seg_len >= overlap {
+                    let rem_i = i + overlap - seg_len;
+                    let wf = 1.0 - (rem_i as f32) / ((overlap - 1).max(1) as f32);
+                    w = w.min(wf);
+                }
+                h_acc[pos + i] += seg.harmonic[i] * w;
+                if let Some(ref tr) = seg.transient {
+                    t_acc[pos + i] += tr[i] * w;
+                }
+                w_acc[pos + i] += w;
+            }
+            if end == total {
+                break;
+            }
+            pos += step;
+        }
+
+        for i in 0..total {
+            let w = w_acc[i];
+            if w > 1.0e-8 {
+                h_acc[i] /= w;
+                if any_trans {
+                    t_acc[i] /= w;
+                }
+            }
+        }
+
+        let transient = if any_trans { Some(t_acc) } else { None };
+        let breath: Vec<f32> = if let Some(ref tr) = transient {
+            wave.iter()
+                .zip(h_acc.iter())
+                .zip(tr.iter())
+                .map(|((&y, &h), &t)| y - h - t)
+                .collect()
+        } else {
+            wave.iter()
+                .zip(h_acc.iter())
+                .map(|(&y, &h)| y - h)
+                .collect()
+        };
+
+        Ok(HnsepSeparation {
+            harmonic: h_acc,
+            breath,
+            transient,
+            trans_gate_max: max_gate,
         })
     }
 
@@ -1832,6 +1968,53 @@ mod tests {
         );
         for i in 0..wave.len() {
             assert!((sep.harmonic[i] + sep.breath[i] - wave[i]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn melos_three_way_cache_tag_fingerprints_updated_weights_and_chunks_long_wav() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = dir.path().join("melos-hnsep.onnx");
+        let p2 = dir.path().join("melos-hnsep-v2.onnx");
+        let b1 = build_synthetic_three_way_hnsep_onnx(0.60, 0.25, 0.75);
+        let b2 = build_synthetic_three_way_hnsep_onnx(0.75, 0.15, 0.80);
+        std::fs::write(&p1, &b1).unwrap();
+        std::fs::write(&p2, &b2).unwrap();
+
+        let tag1 = compute_hnsep_cache_tag(HnsepModelKind::MelosThreeWay, &p1, None);
+        let tag2 = compute_hnsep_cache_tag(HnsepModelKind::MelosThreeWay, &p2, None);
+        assert!(tag1.starts_with("melos_"), "expected fingerprinted tag, got {tag1}");
+        assert!(tag2.starts_with("melos_"), "expected fingerprinted tag, got {tag2}");
+        assert_ne!(tag1, tag2, "updated weights must auto-invalidate prior disk caches");
+
+        // Verify streaming full-file hash detects a single-byte mutation deep inside the interior (>16 KB).
+        let mid_a = dir.path().join("mid_a.onnx");
+        let mid_b = dir.path().join("mid_b.onnx");
+        let mut blob = vec![0x5Au8; 40_000];
+        std::fs::write(&mid_a, &blob).unwrap();
+        blob[20_000] ^= 0x01;
+        std::fs::write(&mid_b, &blob).unwrap();
+        let fp_a = file_content_fingerprint(&mid_a).unwrap();
+        let fp_b = file_content_fingerprint(&mid_b).unwrap();
+        assert_eq!(fp_a.0, fp_b.0);
+        assert_ne!(fp_a.1, fp_b.1, "full-file fingerprint must detect interior byte changes");
+
+        if crate::loader::resolve_ort_library_path(None).is_err() {
+            return;
+        }
+        // Verify >12s long waveform triggers chunked OLA with exact conservation
+        let sess = HnsepSession::load(&p1, DevicePreference::Cpu).unwrap();
+        assert_eq!(sess.cache_tag(), tag1);
+        let n_long = 13 * 44_100;
+        let wave: Vec<f32> = (0..n_long)
+            .map(|i| 0.35 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 44_100.0).sin())
+            .collect();
+        let sep = sess.separate_three_way(&wave).unwrap();
+        let tr = sep.transient.as_ref().unwrap();
+        assert_eq!(sep.harmonic.len(), n_long);
+        for i in (0..n_long).step_by(37) {
+            let recon = sep.harmonic[i] + sep.breath[i] + tr[i];
+            assert!((recon - wave[i]).abs() < 1e-5, "chunked OLA conservation err at {i}");
         }
     }
 }

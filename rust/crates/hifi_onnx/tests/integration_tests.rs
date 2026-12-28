@@ -713,7 +713,16 @@ fn multi_hnsep_presets_conservation_and_numerical_parity() {
         melos_sess.model_kind(),
         hifi_onnx::HnsepModelKind::MelosThreeWay
     );
-    assert_eq!(melos_sess.cache_tag(), "");
+    let melos_bytes = std::fs::metadata(&melos_p).unwrap().len();
+    if melos_bytes == 9_957_304 {
+        assert_eq!(melos_sess.cache_tag(), "");
+    } else {
+        assert!(
+            melos_sess.cache_tag().starts_with("melos_") && melos_sess.cache_tag().len() == 14,
+            "expected fingerprinted cache_tag for updated melos-hnsep.onnx, got {:?}",
+            melos_sess.cache_tag()
+        );
+    }
     let t0 = std::time::Instant::now();
     let sep_m = melos_sess.separate_three_way_sr(&wave, 44_100).unwrap();
     let melos_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -727,7 +736,8 @@ fn multi_hnsep_presets_conservation_and_numerical_parity() {
         .fold(0.0f32, f32::max);
     assert!(max_err_m < 1e-5, "melos conservation err={max_err_m}");
     eprintln!(
-        "[multi_hnsep] melos_v060 ({:.2}s): {:.1} ms, cons_err={:.2e}",
+        "[multi_hnsep] melos_hnsep [{}] ({:.2}s): {:.1} ms, cons_err={:.2e}",
+        melos_sess.cache_tag(),
         wave.len() as f64 / 44100.0,
         melos_ms,
         max_err_m

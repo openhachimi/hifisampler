@@ -4,17 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Melos release tag (even minor version, e.g. v0.6.1)'
+        description: 'Melos release tag (even minor version, e.g. v0.6.2)'
         required: true
-        default: 'v0.6.1'
+        default: 'v0.6.2'
       models_tag:
         description: 'Release tag containing pre-packaged melos-*-win64-dml.zip ONNX weights (vocoder + neural, or v0.4.0 base)'
         required: true
-        default: 'v0.6.1'
+        default: 'v0.6.2'
       neural_models_tag:
         description: 'Optional fallback release tag supplying melos-neural-weights-*.zip / melos-*-win64-dml.zip if models_tag lacks melos/neural/'
         required: false
-        default: 'v0.6.1'
+        default: 'v0.6.2'
       platforms:
         description: 'Targets to build (all, unix, or comma-separated ids: win64,macos-arm64,macos-x64,linux-x64,linux-arm64)'
         required: true
@@ -176,6 +176,8 @@ jobs:
           if [ -x "../.venv/Scripts/python.exe" ]; then PY="../.venv/Scripts/python.exe"; else PY="../.venv/bin/python"; fi
           ORT_DYLIB_PATH="$("$PY" -c "import pathlib, onnxruntime; capi = pathlib.Path(onnxruntime.__file__).resolve().parent / 'capi'; print(next(str(p) for p in sorted(capi.iterdir()) if p.is_file() and ('onnxruntime.so' in p.name or 'onnxruntime.dylib' in p.name or p.name == 'onnxruntime.dll') and 'pybind' not in p.name))")" \
             cargo test -p hifi_onnx --test integration_tests --release -- neural_sustain_coart_and_style_adapter_sessions_run_when_onnx_available
+          ORT_DYLIB_PATH="$("$PY" -c "import pathlib, onnxruntime; capi = pathlib.Path(onnxruntime.__file__).resolve().parent / 'capi'; print(next(str(p) for p in sorted(capi.iterdir()) if p.is_file() and ('onnxruntime.so' in p.name or 'onnxruntime.dylib' in p.name or p.name == 'onnxruntime.dll') and 'pybind' not in p.name))")" \
+            cargo test -p hifi_onnx --test integration_tests --release -- multi_hnsep_presets_conservation_and_numerical_parity
           cargo test -p hifi_server --test server_integration --test test_phrase_pipeline --test test_vb_profile_integration --release
           cargo build --release -p hifi_server -p hifi_client
 

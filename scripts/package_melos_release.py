@@ -863,7 +863,7 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
             "@set params=100 0 !120 AA\r\n"
             f'@call %helper% "%oto%{sep}a.wav" C4 480@120+0 0 40 600 100 -300 0 10 0 100 100 0 0\r\n'
             "@if errorlevel 1 exit /b 1\r\n"
-            '@set flag="Ht-20g-25"\r\n'
+            '@set flag="Hb120Hv90Ht-20g-25"\r\n'
             "@set vel=100\r\n"
             f"@set temp={note2_wav}\r\n"
             "@set params=100 0 !120 AA\r\n"
@@ -907,7 +907,7 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
             steps = [
                 [str(resamp_copied), str(in_wav), str(note1_wav), "C4", "100", "Ht15g25", "40", "600", "100", "-300", "100", "0", "!120", "AA"],
                 [str(wavtool_copied), out_wav_rel, str(note1_wav), "0", "480@120+0", "0", "10", "0", "100", "100", "0", "0"],
-                [str(resamp_copied), str(in_wav), str(note2_wav), "D4", "100", "Ht-20g-25", "40", "600", "100", "-300", "100", "0", "!120", "AA"],
+                [str(resamp_copied), str(in_wav), str(note2_wav), "D4", "100", "Hb120Hv90Ht-20g-25", "40", "600", "100", "-300", "100", "0", "!120", "AA"],
                 [str(wavtool_copied), out_wav_rel, str(note2_wav), "0", "480@120+0", "0", "10", "0", "100", "100", "0", "0"],
             ]
             for idx, cmd in enumerate(steps, 1):
@@ -945,9 +945,16 @@ def run_isolated_smoke_test(aio_path: Path, version_tag: str, meta: dict[str, ob
             raise AssertionError("Melos accidentally executed legacy Hifisampler start script!")
         if poison_hifi_bin.read_bytes() != b"HIFIBIN1_CORRUPTED_POISON_DATA":
             raise AssertionError("Melos modified legacy .hifi.bin cache file!")
+        if poison_hnsep_bin.read_bytes() != b"HIFIBIN1_CORRUPTED_POISON_HNSEP":
+            raise AssertionError("Melos modified legacy _hnsep.hifi.bin cache file!")
         melos_bins_created = list((work_dir / "oto").glob("*.melos.bin"))
         if not melos_bins_created:
             raise AssertionError("Expected *.melos.bin caches in voicebank directory, found none!")
+        hnsep_bins_created = list((work_dir / "oto").glob("*_hnsep_melos_*.melos.bin"))
+        if not hnsep_bins_created:
+            raise AssertionError(
+                f"Expected fingerprinted *_hnsep_melos_*.melos.bin from real Hb/Hv separation, got: {[p.name for p in melos_bins_created]}"
+            )
 
         health = http_get_json(f"http://127.0.0.1:{smoke_port}/health", timeout=2.0)
         if health.get("service") != "melos-server":
@@ -1028,7 +1035,7 @@ def write_platform_summary_json(out_dir: Path, pkg_platform: str, assets: list[t
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Package Melos release archives and run isolated smoke tests.")
-    parser.add_argument("--version", default="v0.6.0", help="Release tag version (default: v0.6.0)")
+    parser.add_argument("--version", default="v0.6.2", help="Release tag version (default: v0.6.2)")
     parser.add_argument(
         "--platform",
         default=None,
