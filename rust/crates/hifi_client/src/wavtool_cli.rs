@@ -12,6 +12,7 @@ use crate::launcher::{
     try_optimistic_post_detail, OptimisticPostDetail,
 };
 use hifi_core::audio::is_null_device;
+use hifi_core::brand;
 use hifi_core::wavtool::{
     execute_standalone_wavtool_step_ext, has_active_standalone_cursor, parse_f64_locale_safe,
     parse_sample_rate_override, parse_wavtool_cli_args, WavtoolCliArgs,
@@ -81,7 +82,7 @@ fn has_fresh_melos_sidecar(input_file: &str, matched_bat: Option<&BatInspection>
     }
     let wav_path = Path::new(input_file);
     let mut os = wav_path.as_os_str().to_os_string();
-    os.push(".melos");
+    os.push(brand::SIDECAR_SUFFIX);
     let sidecar_path = Path::new(&os);
     let Ok(sc_meta) = fs::metadata(sidecar_path) else {
         return false;
@@ -241,7 +242,7 @@ pub fn run_wavtool(raw_args: &[String]) -> i32 {
 
 fn run_wavtool_with_read_timeout(raw_args: &[String], server_read_timeout: Duration) -> i32 {
     if raw_args.len() == 1 && (raw_args[0] == "-V" || raw_args[0] == "--version") {
-        println!("melos-wavtool {}", env!("CARGO_PKG_VERSION"));
+        println!("{} {}", brand::WAVTOOL_NAME, env!("CARGO_PKG_VERSION"));
         return 0;
     }
     if raw_args.is_empty() {
@@ -285,7 +286,7 @@ fn run_wavtool_with_read_timeout(raw_args: &[String], server_read_timeout: Durat
         let loc = resolve_server_location();
         if loc.server_root.is_none()
             && loc.server_exe.is_none()
-            && std::env::var_os("MELOS_PORT").is_none()
+            && std::env::var_os(brand::ENV_PORT).is_none()
         {
             return run_standalone_local(&parsed, matched_bat);
         }
@@ -362,7 +363,8 @@ fn run_wavtool_with_read_timeout(raw_args: &[String], server_read_timeout: Durat
                 || fs::metadata(&parsed.input_file).is_ok_and(|m| m.len() > 256));
         if can_fallback_standalone {
             eprintln!(
-                "[Wavtool] Warning: Melos server unavailable ({err}); falling back to standalone wavtool."
+                "[Wavtool] Warning: {} server unavailable ({err}); falling back to standalone wavtool.",
+                brand::NAME
             );
             return run_standalone_local(&parsed, matched_bat);
         }
@@ -421,7 +423,7 @@ fn normalized_exe_key(p: &Path) -> String {
 /// Detects whether `melos` CLI invocation is acting as Wavtool vs Resampler
 /// (supports copying `melos.exe` directly into `OpenUtau/Wavtools/` Moresampler-style).
 pub fn looks_like_wavtool_invocation(raw_args: &[String]) -> bool {
-    if let Ok(role) = std::env::var("MELOS_ROLE") {
+    if let Ok(role) = std::env::var(brand::ENV_ROLE) {
         let lower = role.trim().to_ascii_lowercase();
         if lower == "wavtool" {
             return true;

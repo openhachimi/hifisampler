@@ -10,6 +10,7 @@ pub mod wavtool_cli;
 use args::{is_null_output, normalize_utau_raw_args, parse_utau_args, resolve_client_path};
 use bat_inspector::locate_and_inspect_temp_bat;
 use config::{resolve_server_location, resolve_target_port};
+use hifi_core::brand;
 use http::build_request_payload;
 use launcher::{
     communicate_with_server_path, ensure_server_running_with_mode, try_optimistic_post_path,
@@ -28,7 +29,7 @@ struct ClientPrefetchPayload {
 /// Execute single-note CLI client workflow (`POST /`) and return exit code.
 pub fn run(raw_args: &[String]) -> i32 {
     if raw_args.len() == 1 && (raw_args[0] == "-V" || raw_args[0] == "--version") {
-        println!("melos {}", env!("CARGO_PKG_VERSION"));
+        println!("{} {}", brand::ID, env!("CARGO_PKG_VERSION"));
         return 0;
     }
     run_resampler_with_endpoint(raw_args, "/", true)
@@ -40,9 +41,9 @@ pub fn run(raw_args: &[String]) -> i32 {
 pub fn run_melos(raw_args: &[String]) -> i32 {
     if raw_args.len() == 1 && (raw_args[0] == "-V" || raw_args[0] == "--version") {
         if looks_like_wavtool_invocation(raw_args) {
-            println!("melos-wavtool {}", env!("CARGO_PKG_VERSION"));
+            println!("{} {}", brand::WAVTOOL_NAME, env!("CARGO_PKG_VERSION"));
         } else {
-            println!("melos {}", env!("CARGO_PKG_VERSION"));
+            println!("{} {}", brand::ID, env!("CARGO_PKG_VERSION"));
         }
         return 0;
     }
@@ -58,7 +59,7 @@ pub fn run_melos(raw_args: &[String]) -> i32 {
     let endpoint = match parse_utau_args(raw_args) {
         Ok(parsed) => {
             if !is_null_output(&parsed.out_file) {
-                let forced = std::env::var("MELOS_PHRASE_PREPARE")
+                let forced = std::env::var(brand::ENV_PHRASE_PREPARE)
                     .ok()
                     .is_some_and(|v| v.trim() == "1");
                 if forced {

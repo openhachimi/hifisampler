@@ -1,10 +1,11 @@
+use hifi_core::brand;
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_PORT: u16 = 8574;
-pub const MELOS_SERVER_CONFIG_FILE: &str = "melos-server.yaml";
-pub const MELOS_SERVER_DEFAULT_CONFIG_FILE: &str = "melos-server.default.yaml";
+pub const DEFAULT_PORT: u16 = brand::DEFAULT_PORT;
+pub const MELOS_SERVER_CONFIG_FILE: &str = brand::SERVER_CONFIG_FILE;
+pub const MELOS_SERVER_DEFAULT_CONFIG_FILE: &str = brand::SERVER_DEFAULT_CONFIG_FILE;
 
 #[derive(Debug, Clone, Default)]
 pub struct ServerLocation {
@@ -32,7 +33,7 @@ impl ServerBeacon {
             return false;
         }
         if let Some(ref prod) = self.product {
-            if !prod.eq_ignore_ascii_case("melos") {
+            if !prod.eq_ignore_ascii_case(brand::ID) {
                 return false;
             }
         } else {
@@ -81,7 +82,7 @@ pub fn home_dir() -> Option<PathBuf> {
 }
 
 pub fn beacon_file_path() -> Option<PathBuf> {
-    home_dir().map(|h| h.join(".melos").join("server.json"))
+    home_dir().map(|h| h.join(brand::HOME_DIR).join("server.json"))
 }
 
 pub fn read_beacon() -> Option<ServerBeacon> {
@@ -103,7 +104,7 @@ pub fn read_beacon_from_path(path: &Path) -> Option<ServerBeacon> {
 pub fn resolve_target_port() -> u16 {
     let beacon = read_beacon();
     let config_port = find_port_in_nearby_config();
-    let env_port = std::env::var("MELOS_PORT")
+    let env_port = std::env::var(brand::ENV_PORT)
         .ok()
         .filter(|v| !v.trim().is_empty());
     resolve_target_port_with(
@@ -140,7 +141,7 @@ pub fn resolve_target_port_with(
 
 fn find_port_in_nearby_config() -> Option<u16> {
     let mut dirs = Vec::new();
-    if let Ok(home) = std::env::var("MELOS_HOME") {
+    if let Ok(home) = std::env::var(brand::ENV_HOME) {
         if !home.trim().is_empty() {
             dirs.push(PathBuf::from(home.trim()));
         }
@@ -193,17 +194,17 @@ fn parse_yaml_port_line(path: &Path) -> Option<u16> {
 
 pub fn server_bin_name() -> &'static str {
     if cfg!(windows) {
-        "melos-server.exe"
+        brand::SERVER_EXE
     } else {
-        "melos-server"
+        brand::SERVER_NAME
     }
 }
 
 pub fn launcher_script_name() -> &'static str {
     if cfg!(windows) {
-        "melos-start.bat"
+        brand::START_BAT
     } else {
-        "melos-start.sh"
+        brand::START_SH
     }
 }
 
@@ -237,7 +238,7 @@ fn find_server_exe_in_candidates(
 ) -> Option<PathBuf> {
     let bin = server_bin_name();
 
-    if let Ok(env_bin) = std::env::var("MELOS_SERVER_EXE") {
+    if let Ok(env_bin) = std::env::var(brand::ENV_SERVER_EXE) {
         let p = PathBuf::from(env_bin.trim());
         if p.is_file() {
             return Some(p);
@@ -332,7 +333,7 @@ pub fn resolve_server_location() -> ServerLocation {
         .as_ref()
         .and_then(|p| p.parent().map(Path::to_path_buf));
 
-    if let Ok(env_home) = std::env::var("MELOS_HOME") {
+    if let Ok(env_home) = std::env::var(brand::ENV_HOME) {
         let p = PathBuf::from(env_home.trim());
         if !env_home.trim().is_empty() {
             if let Some(loc) = probe_server_dir(&p, exe_dir.as_deref(), beacon.as_ref()) {
@@ -387,8 +388,8 @@ pub fn resolve_server_location() -> ServerLocation {
     // Sibling OpenUtau plugin layout fallback: strictly `melos` / `melos*` only (never `hifi*`).
     if let Some(openutau_root) = exe_dir.as_deref().and_then(Path::parent) {
         for rel in [
-            Path::new("Resamplers").join("melos"),
-            Path::new("Wavtools").join("melos"),
+            Path::new("Resamplers").join(brand::ID),
+            Path::new("Wavtools").join(brand::ID),
             PathBuf::from("Resamplers"),
             PathBuf::from("Wavtools"),
         ] {
@@ -410,7 +411,7 @@ pub fn resolve_server_location() -> ServerLocation {
                             .and_then(|n| n.to_str())
                             .unwrap_or("")
                             .to_ascii_lowercase();
-                        lower != "melos" && lower.starts_with("melos")
+                        lower != brand::ID && lower.starts_with(brand::ID)
                     })
                     .collect();
                 // Deterministic descending sort prefers newest versioned folder (e.g. melos-v0.2.2 > melos-v0.2.1).

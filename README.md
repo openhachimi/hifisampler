@@ -123,6 +123,22 @@ No Rust toolchain, Python installation, or manual dependency/model setup require
    .\melos-server.exe --register-only
    ```
 
+#### Reusing the clients in another engine
+
+The `melos` and `melos-wavtool` clients can be built under another name for an engine that provides its own server. Set these variables at build time; when unset, the result is regular Melos:
+
+| Variable | Default | Used for |
+| :--- | :--- | :--- |
+| `MELOS_BRAND_ID` | `melos` | Executable, server, config, beacon, sidecar and environment variable names |
+| `MELOS_BRAND_NAME` | `Melos` | Messages |
+| `MELOS_BRAND_PORT` | `8574` | Default server port |
+
+```bash
+MELOS_BRAND_ID=myengine MELOS_BRAND_NAME=MyEngine MELOS_BRAND_PORT=8600 cargo build --release -p hifi_client
+```
+
+Cargo still names the outputs `melos` and `melos-wavtool`; rename them to `myengine` and `myengine-wavtool`. `melos-server` is not affected by these variables. See [`brand.rs`](rust/crates/hifi_core/src/brand.rs) for the full list of names.
+
 ---
 
 ## Hardware Acceleration & `melos-server.yaml` Options

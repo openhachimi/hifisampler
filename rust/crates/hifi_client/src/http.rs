@@ -116,7 +116,8 @@ pub fn http_request_loopback(
         .map_err(HttpError::Io)?;
 
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: melos-client\r\nConnection: close\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: {}-client\r\nConnection: close\r\n",
+        hifi_core::brand::ID
     );
     if let Some((payload, media_type)) = body {
         req.push_str(&format!(

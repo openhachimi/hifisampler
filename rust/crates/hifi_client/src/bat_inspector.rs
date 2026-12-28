@@ -2,6 +2,7 @@
 //!
 //! Handles Windows ANSI codepages (Shift-JIS CP932, GBK CP936, etc.) safely without assuming UTF-8.
 
+use hifi_core::brand;
 use hifi_core::wavtool::parse_sample_rate_override;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -16,8 +17,7 @@ pub fn is_melos_resampler_path(resamp_path: &str) -> bool {
         return false;
     }
     let stem = fname.rsplit_once('.').map_or(fname.as_str(), |(s, _)| s);
-    !stem.contains("wavtool")
-        && (stem == "melos" || stem.starts_with("melos-") || stem.starts_with("melos_"))
+    brand::is_resampler_stem(stem)
 }
 
 #[derive(Debug, Clone)]
@@ -47,7 +47,7 @@ impl BatInspection {
         };
         let fname = file_name_cmp(tool);
         let stem = fname.rsplit_once('.').map_or(fname.as_str(), |(s, _)| s);
-        stem.starts_with("melos")
+        stem.starts_with(brand::ID)
     }
 
     /// Returns true when `temp.bat` contains zero `melos` resampler steps (e.g. pure external
@@ -178,7 +178,7 @@ impl BatInspection {
         };
         let fname = file_name_cmp(t);
         let stem = fname.rsplit_once('.').map_or(fname.as_str(), |(s, _)| s);
-        if !stem.starts_with("melos") {
+        if !stem.starts_with(brand::ID) {
             return false;
         }
         let o_resolved = resolve_against_bat_dir(

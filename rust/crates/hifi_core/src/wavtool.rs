@@ -10,6 +10,7 @@ use crate::audio::{
     is_null_device, read_wav_raw, read_wav_with_target_rate, to_os_long_path, AudioBuffer,
     AudioError, DEFAULT_SAMPLE_RATE,
 };
+use crate::brand;
 use crate::cache::{rename_with_retry, stat_sig, StatSig};
 use std::f64::consts::PI;
 use std::fs::{self, File, OpenOptions};
@@ -716,12 +717,12 @@ fn standalone_cursor_dir() -> PathBuf {
                         && meta.uid() == uid
                         && (meta.mode() & 0o077) == 0
                     {
-                        return xdg_path.join(format!("melos-wavtool-cursors-{uid}"));
+                        return xdg_path.join(format!("{}-cursors-{uid}", brand::WAVTOOL_NAME));
                     }
                 }
             }
         }
-        std::env::temp_dir().join(format!("melos-wavtool-cursors-{uid}"))
+        std::env::temp_dir().join(format!("{}-cursors-{uid}", brand::WAVTOOL_NAME))
     }
     #[cfg(not(unix))]
     {
@@ -738,7 +739,7 @@ fn standalone_cursor_dir() -> PathBuf {
                 }
             })
             .collect();
-        std::env::temp_dir().join(format!("melos-wavtool-cursors-{safe_user}"))
+        std::env::temp_dir().join(format!("{}-cursors-{safe_user}", brand::WAVTOOL_NAME))
     }
 }
 

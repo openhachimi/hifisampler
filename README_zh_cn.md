@@ -123,6 +123,22 @@
    .\melos-server.exe --register-only
    ```
 
+#### 在其他引擎中复用客户端
+
+自带服务端的引擎可以用其他名称编译 `melos` 与 `melos-wavtool` 客户端。在编译时设置以下环境变量即可；不设置时得到的就是普通的 Melos：
+
+| 变量 | 默认值 | 用途 |
+| :--- | :--- | :--- |
+| `MELOS_BRAND_ID` | `melos` | 可执行文件、服务端、配置、信标、sidecar 与环境变量的名称 |
+| `MELOS_BRAND_NAME` | `Melos` | 提示信息中的名称 |
+| `MELOS_BRAND_PORT` | `8574` | 服务端默认端口 |
+
+```bash
+MELOS_BRAND_ID=myengine MELOS_BRAND_NAME=MyEngine MELOS_BRAND_PORT=8600 cargo build --release -p hifi_client
+```
+
+Cargo 输出的文件名仍为 `melos` 与 `melos-wavtool`，请自行重命名为 `myengine` 与 `myengine-wavtool`。这些变量不影响 `melos-server`。完整的名称列表见 [`brand.rs`](rust/crates/hifi_core/src/brand.rs)。
+
 ---
 
 ## 硬件加速与常用 `melos-server.yaml` 配置
