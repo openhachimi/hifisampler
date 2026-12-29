@@ -9,8 +9,11 @@
 //! | `MELOS_BRAND_ID` | `melos` |
 //! | `MELOS_BRAND_NAME` | `Melos` |
 //! | `MELOS_BRAND_PORT` | `8574` |
+//! | `MELOS_BRAND_WAVTOOL_NAME` | `<id>-wavtool` |
 //!
-//! `hifi_server` is not covered: it always identifies itself as Melos.
+//! Only `-p hifi_client` builds support these variables. `hifi_server` always identifies itself as
+//! Melos, but shares the cursor directory name with the wavtool through `hifi_core`, so do not set
+//! them when building `hifi_server` or the whole workspace.
 
 /// Executable name prefix, and the stem of every other name below.
 pub const ID: &str = env!("BRAND_ID");
@@ -19,7 +22,8 @@ pub const NAME: &str = env!("BRAND_NAME");
 /// Default server port.
 pub const DEFAULT_PORT: u16 = parse_port(env!("BRAND_PORT"));
 
-pub const WAVTOOL_NAME: &str = concat!(env!("BRAND_ID"), "-wavtool");
+/// Wavtool executable stem.
+pub const WAVTOOL_NAME: &str = env!("BRAND_WAVTOOL_NAME");
 /// Server executable stem, also the name expected in its `/health` response.
 pub const SERVER_NAME: &str = concat!(env!("BRAND_ID"), "-server");
 pub const SERVER_EXE: &str = concat!(env!("BRAND_ID"), "-server.exe");
@@ -49,10 +53,24 @@ const fn parse_port(s: &str) -> u16 {
 /// Returns true if a lowercase executable stem is the resampler: `melos`, `melos-*` or `melos_*`,
 /// but not the wavtool.
 pub fn is_resampler_stem(stem: &str) -> bool {
-    !stem.contains("wavtool")
-        && stem
-            .strip_prefix(ID)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '_']))
+    !stem.contains("wavtool") && !has_wavtool_name(stem) && has_name(stem, ID)
+}
+
+/// Returns true if a lowercase executable stem can be the wavtool of this brand: `melos`, `melos-*`,
+/// `melos_*` or [`WAVTOOL_NAME`]. The bare ID counts because one executable can serve both roles.
+pub fn is_wavtool_stem(stem: &str) -> bool {
+    has_name(stem, ID) || has_wavtool_name(stem)
+}
+
+/// Returns true if a lowercase executable stem is [`WAVTOOL_NAME`], optionally with a suffix.
+pub fn has_wavtool_name(stem: &str) -> bool {
+    has_name(stem, WAVTOOL_NAME)
+}
+
+/// `name` itself, or `name` followed by a separator.
+fn has_name(stem: &str, name: &str) -> bool {
+    stem.strip_prefix(name)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '_']))
 }
 
 #[cfg(test)]
@@ -65,7 +83,9 @@ mod tests {
         if ID != "melos" {
             return;
         }
-        assert_eq!(WAVTOOL_NAME, "melos-wavtool");
+        if option_env!("MELOS_BRAND_WAVTOOL_NAME").is_none() {
+            assert_eq!(WAVTOOL_NAME, "melos-wavtool");
+        }
         assert_eq!(SERVER_NAME, "melos-server");
         assert_eq!(SERVER_EXE, "melos-server.exe");
         assert_eq!(START_BAT, "melos-start.bat");
@@ -91,5 +111,18 @@ mod tests {
         assert!(!is_resampler_stem(&format!("{ID}x")));
         assert!(!is_resampler_stem("moresampler"));
         assert!(!is_resampler_stem(""));
+    }
+
+    #[test]
+    fn wavtool_stem_requires_a_separator() {
+        assert!(is_wavtool_stem(ID));
+        assert!(is_wavtool_stem(&format!("{ID}-0.2.1")));
+        assert!(is_wavtool_stem(&format!("{ID}_wavtool")));
+        assert!(is_wavtool_stem(WAVTOOL_NAME));
+        assert!(is_wavtool_stem(&format!("{WAVTOOL_NAME}-0.2.1")));
+        assert!(!is_wavtool_stem(&format!("{ID}x-wavtool")));
+        assert!(!is_wavtool_stem("wavtool4vcv"));
+        assert!(!is_wavtool_stem("wavtool"));
+        assert!(!is_wavtool_stem(""));
     }
 }

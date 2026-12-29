@@ -132,12 +132,13 @@ The `melos` and `melos-wavtool` clients can be built under another name for an e
 | `MELOS_BRAND_ID` | `melos` | Executable, server, config, beacon, sidecar and environment variable names |
 | `MELOS_BRAND_NAME` | `Melos` | Messages |
 | `MELOS_BRAND_PORT` | `8574` | Default server port |
+| `MELOS_BRAND_WAVTOOL_NAME` | `<id>-wavtool` | Wavtool executable name, e.g. `mytool` for `mytool.exe` |
 
 ```bash
 MELOS_BRAND_ID=myengine MELOS_BRAND_NAME=MyEngine MELOS_BRAND_PORT=8600 cargo build --release -p hifi_client
 ```
 
-Cargo still names the outputs `melos` and `melos-wavtool`; rename them to `myengine` and `myengine-wavtool`. `melos-server` is not affected by these variables. See [`brand.rs`](rust/crates/hifi_core/src/brand.rs) for the full list of names.
+Cargo still names the outputs `melos` and `melos-wavtool`; rename them to `myengine` and `myengine-wavtool` (or your `MELOS_BRAND_WAVTOOL_NAME`). Set these variables only for `-p hifi_client` builds: `melos-server` always identifies itself as Melos, and building it or the whole workspace with them can make its cursor directory differ. See [`brand.rs`](rust/crates/hifi_core/src/brand.rs) for the full list of names.
 
 ---
 

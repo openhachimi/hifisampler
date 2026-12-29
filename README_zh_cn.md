@@ -132,12 +132,13 @@
 | `MELOS_BRAND_ID` | `melos` | 可执行文件、服务端、配置、信标、sidecar 与环境变量的名称 |
 | `MELOS_BRAND_NAME` | `Melos` | 提示信息中的名称 |
 | `MELOS_BRAND_PORT` | `8574` | 服务端默认端口 |
+| `MELOS_BRAND_WAVTOOL_NAME` | `<id>-wavtool` | wavtool 可执行文件名，例如 `mytool.exe` 填 `mytool` |
 
 ```bash
 MELOS_BRAND_ID=myengine MELOS_BRAND_NAME=MyEngine MELOS_BRAND_PORT=8600 cargo build --release -p hifi_client
 ```
 
-Cargo 输出的文件名仍为 `melos` 与 `melos-wavtool`，请自行重命名为 `myengine` 与 `myengine-wavtool`。这些变量不影响 `melos-server`。完整的名称列表见 [`brand.rs`](rust/crates/hifi_core/src/brand.rs)。
+Cargo 输出的文件名仍为 `melos` 与 `melos-wavtool`，请自行重命名为 `myengine` 与 `myengine-wavtool`（或所设的 `MELOS_BRAND_WAVTOOL_NAME`）。这些变量仅支持 `-p hifi_client` 构建：`melos-server` 始终以 Melos 标识自身，若带着这些变量构建它或整个 workspace，其 cursor 目录可能不一致。完整的名称列表见 [`brand.rs`](rust/crates/hifi_core/src/brand.rs)。
 
 ---
 

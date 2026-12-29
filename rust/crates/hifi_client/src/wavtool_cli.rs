@@ -438,7 +438,7 @@ pub fn looks_like_wavtool_invocation(raw_args: &[String]) -> bool {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if stem.contains("wavtool") {
+        if stem.contains("wavtool") || brand::has_wavtool_name(&stem) {
             return true;
         }
         if let Some(parent_name) = exe
@@ -772,7 +772,7 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        std::env::set_var("MELOS_PORT", closed_port.to_string());
+        std::env::set_var(brand::ENV_PORT, closed_port.to_string());
         let cli_code = run_wavtool(&[
             cli_out.to_string_lossy().into_owned(),
             n0.to_string_lossy().into_owned(),
@@ -783,10 +783,10 @@ mod tests {
         assert_eq!(read_wav_raw(&cli_out).unwrap().samples.len(), 6615);
 
         // Case 3: Step 2 on `cli_out` (with active local `MWCURS03` cursor) bypasses network completely,
-        // succeeding even if `MELOS_PORT` now points to a stalling/hanging TCP listener!
+        // succeeding even if the port variable now points to a stalling/hanging TCP listener!
         let stall_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stall_port = stall_listener.local_addr().unwrap().port();
-        std::env::set_var("MELOS_PORT", stall_port.to_string());
+        std::env::set_var(brand::ENV_PORT, stall_port.to_string());
         let step2_code = run_wavtool_with_read_timeout(
             &[
                 cli_out.to_string_lossy().into_owned(),
@@ -828,7 +828,7 @@ mod tests {
             ],
             Duration::from_millis(100),
         );
-        std::env::remove_var("MELOS_PORT");
+        std::env::remove_var(brand::ENV_PORT);
         let _ = accept_thread.join();
 
         assert_eq!(
@@ -880,7 +880,7 @@ mod tests {
             }
             String::new()
         });
-        std::env::set_var("MELOS_PORT", live_port.to_string());
+        std::env::set_var(brand::ENV_PORT, live_port.to_string());
         std::env::set_var("resamp", r"C:\Resamplers\moresampler.exe");
         let fwd_code = run_wavtool(&[
             mixed_no_bat_out.to_string_lossy().into_owned(),
@@ -889,7 +889,7 @@ mod tests {
             "150.0".into(),
         ]);
         std::env::remove_var("resamp");
-        std::env::remove_var("MELOS_PORT");
+        std::env::remove_var(brand::ENV_PORT);
         assert_eq!(fwd_code, 0);
         let fwd_json: serde_json::Value =
             serde_json::from_str(&recv_thread.join().unwrap()).unwrap();

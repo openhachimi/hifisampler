@@ -47,7 +47,7 @@ impl BatInspection {
         };
         let fname = file_name_cmp(tool);
         let stem = fname.rsplit_once('.').map_or(fname.as_str(), |(s, _)| s);
-        stem.starts_with(brand::ID)
+        brand::is_wavtool_stem(stem)
     }
 
     /// Returns true when `temp.bat` contains zero `melos` resampler steps (e.g. pure external
@@ -178,7 +178,7 @@ impl BatInspection {
         };
         let fname = file_name_cmp(t);
         let stem = fname.rsplit_once('.').map_or(fname.as_str(), |(s, _)| s);
-        if !stem.starts_with(brand::ID) {
+        if !brand::is_wavtool_stem(stem) {
             return false;
         }
         let o_resolved = resolve_against_bat_dir(

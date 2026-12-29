@@ -96,7 +96,7 @@ fn cli_succeeds_against_ephemeral_loopback_http_server() {
             "A4",
             "100",
         ])
-        .env("MELOS_PORT", port.to_string())
+        .env(hifi_core::brand::ENV_PORT, port.to_string())
         .env("HIFISAMPLER_PORT", "1")
         .output()
         .unwrap();
@@ -194,7 +194,7 @@ fn melos_and_wavtool_absolutize_relative_openutau_paths_against_client_cwd() {
     // 1) `melos` invoked inside `temp.bat` (inherits `tool` + `output` env vars) -> routes to `/phrase/prepare`
     let out1 = Command::new(melos_bin())
         .current_dir(&cache_dir)
-        .env("MELOS_PORT", port.to_string())
+        .env(hifi_core::brand::ENV_PORT, port.to_string())
         .env("tool", melos_wavtool_bin())
         .env("output", "cat-0a64f33c8dc05542.wav")
         .args(["wav-src.wav", "res-0001.wav", "C4", "100"])
@@ -210,7 +210,7 @@ fn melos_and_wavtool_absolutize_relative_openutau_paths_against_client_cwd() {
     // 2) `melos-wavtool` invoked in Cache dir with relative `cat-0a64f33c8dc05542.wav` AND comma-decimal tokens
     let out2 = Command::new(melos_wavtool_bin())
         .current_dir(&cache_dir)
-        .env("MELOS_PORT", port.to_string())
+        .env(hifi_core::brand::ENV_PORT, port.to_string())
         .args([
             "cat-0a64f33c8dc05542.wav",
             "res-0001.wav",
@@ -236,7 +236,7 @@ fn melos_and_wavtool_absolutize_relative_openutau_paths_against_client_cwd() {
     // 3) `melos` invoked with `NUL` sink -> preserves null sink (`/` endpoint, never `<cwd>\NUL`)
     let out3 = Command::new(melos_bin())
         .current_dir(&cache_dir)
-        .env("MELOS_PORT", port.to_string())
+        .env(hifi_core::brand::ENV_PORT, port.to_string())
         .args(["wav-src.wav", "NUL", "C4", "100"])
         .output()
         .unwrap();
@@ -252,7 +252,7 @@ fn melos_and_wavtool_absolutize_relative_openutau_paths_against_client_cwd() {
     //    -> MUST route to `POST /` (full WAV), NEVER `/phrase/prepare` (64-sample silent stub)!
     let out4 = Command::new(melos_bin())
         .current_dir(&cache_dir)
-        .env("MELOS_PORT", port.to_string())
+        .env(hifi_core::brand::ENV_PORT, port.to_string())
         .env_remove("tool")
         .env_remove("TOOL")
         .env_remove("output")
@@ -278,7 +278,7 @@ fn melos_and_wavtool_absolutize_relative_openutau_paths_against_client_cwd() {
     // 5) Classic UTAU 12-arg unquoted empty `%flag%` inside `temp.bat` -> normalized to 13 args
     let out5 = Command::new(melos_bin())
         .current_dir(&cache_dir)
-        .env("MELOS_PORT", port.to_string())
+        .env(hifi_core::brand::ENV_PORT, port.to_string())
         .env("tool", melos_wavtool_bin())
         .env("output", "cat-0a64f33c8dc05542.wav")
         .args([
