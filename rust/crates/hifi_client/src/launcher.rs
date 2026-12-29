@@ -1,5 +1,6 @@
 use crate::config::ServerLocation;
 use crate::http::{http_request_loopback, HttpError};
+use hifi_core::brand;
 use std::fs::{File, OpenOptions};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -161,7 +162,7 @@ pub fn is_server_ready(port: u16) -> bool {
             Duration::from_millis(500),
             Duration::from_secs(2),
         ),
-        Ok(resp) if resp.status == 200 && resp.body.contains("\"melos-server\"")
+        Ok(resp) if resp.status == 200 && resp.body.contains(&format!("\"{}\"", brand::SERVER_NAME))
     )
 }
 
@@ -178,15 +179,15 @@ pub fn startup_lock_path(port: u16) -> PathBuf {
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
     {
-        let dir = PathBuf::from(home).join(".melos");
+        let dir = PathBuf::from(home).join(brand::HOME_DIR);
         if std::fs::create_dir_all(&dir).is_ok() {
-            return dir.join(format!("melos-client-startup-{port}.lock"));
+            return dir.join(format!("{}-client-startup-{port}.lock", brand::ID));
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        let dir = PathBuf::from(local).join("melos");
+        let dir = PathBuf::from(local).join(brand::ID);
         if std::fs::create_dir_all(&dir).is_ok() {
-            return dir.join(format!("melos-client-startup-{port}.lock"));
+            return dir.join(format!("{}-client-startup-{port}.lock", brand::ID));
         }
     }
     let raw_user = std::env::var("USERNAME")
@@ -202,24 +203,24 @@ pub fn startup_lock_path(port: u16) -> PathBuf {
             }
         })
         .collect();
-    std::env::temp_dir().join(format!("melos-client-startup-{port}-{safe_user}.lock"))
+    std::env::temp_dir().join(format!(
+        "{}-client-startup-{port}-{safe_user}.lock",
+        brand::ID
+    ))
 }
 
 const SCRUBBED_BATCH_ENV_KEYS: &[&str] = &[
-    "tool",
-    "output",
-    "resamp",
-    "samples",
-    "cachedir",
-    "flag",
-    "env",
-    "stp",
-    "vel",
-    "params",
+    "tool", "output", "resamp", "samples", "cachedir", "flag", "env", "stp", "vel", "params",
     "helper",
-    "melos_phrase_prepare",
-    "melos_role",
 ];
+
+/// Returns true if a variable set by `temp.bat` or for a single client call must not reach the server.
+fn is_scrubbed_env_key(key: &str) -> bool {
+    SCRUBBED_BATCH_ENV_KEYS
+        .iter()
+        .chain(&[brand::ENV_PHRASE_PREPARE, brand::ENV_ROLE])
+        .any(|k| k.eq_ignore_ascii_case(key))
+}
 
 fn clean_temp_dir_for_daemon() -> Option<String> {
     if let Ok(tmp) = std::env::var("TMP") {
@@ -250,7 +251,7 @@ fn build_scrubbed_win32_env_block() -> Vec<u16> {
             continue;
         }
         let lower = k_lossy.to_ascii_lowercase();
-        if SCRUBBED_BATCH_ENV_KEYS.contains(&lower.as_str()) {
+        if is_scrubbed_env_key(&k_lossy) {
             continue;
         }
         if lower == "temp" {
@@ -368,7 +369,9 @@ fn wait_for_server_with_child(
             if let Some(code) = proc_guard.poll_exit_code() {
                 if code != 0 {
                     return Err(format!(
-                        "melos-server exited prematurely with code {code} (check logs/melos-server.log in '{}').",
+                        "{} exited prematurely with code {code} (check logs/{} in '{}').",
+                        brand::SERVER_NAME,
+                        brand::SERVER_LOG_FILE,
                         proc_guard.working_dir.display()
                     ));
                 }
@@ -411,12 +414,19 @@ pub fn ensure_server_running_with_mode(
         if is_server_ready(port) {
             proceed_to_communication = true;
         } else if !is_port_in_use(port) {
-            println!("[Main] Port {port} is free. Launching Melos server...");
+            println!(
+                "[Main] Port {port} is free. Launching {} server...",
+                brand::NAME
+            );
             if loc.server_root.is_none() && loc.server_exe.is_none() {
-                return Err(
-                    "Could not locate Melos server directory. Please run melos-start.bat (or 'melos-server --register-only') once in the Melos installation folder to register ~/.melos/server.json, or set MELOS_HOME."
-                        .to_string(),
-                );
+                return Err(format!(
+                    "Could not locate {name} server directory. Please run {bat} (or '{server} --register-only') once in the {name} installation folder to register ~/{home}/server.json, or set {env_home}.",
+                    name = brand::NAME,
+                    bat = brand::START_BAT,
+                    server = brand::SERVER_NAME,
+                    home = brand::HOME_DIR,
+                    env_home = brand::ENV_HOME,
+                ));
             }
             let child = launch_server_process_with_mode(loc, port, require_native_server)?;
             wait_for_server_with_child(port, SERVER_WAIT_TIMEOUT, "[InitialWait]", Some(&child))?;
@@ -536,10 +546,14 @@ fn launch_server_process_with_mode(
     } else if let Some(ref launcher) = loc.launcher_script {
         format!("cmd.exe /C \"\"{}\" {managed_args}\"", launcher.display())
     } else {
-        return Err(
-            "Native melos-server.exe binary was not found. Please run melos-start.bat or 'melos-server.exe --register-only' in your Melos installation folder to register ~/.melos/server.json (or set MELOS_HOME)."
-                .to_string(),
-        );
+        return Err(format!(
+            "Native {exe} binary was not found. Please run {bat} or '{exe} --register-only' in your {name} installation folder to register ~/{home}/server.json (or set {env_home}).",
+            exe = brand::SERVER_EXE,
+            bat = brand::START_BAT,
+            name = brand::NAME,
+            home = brand::HOME_DIR,
+            env_home = brand::ENV_HOME,
+        ));
     };
 
     let mut cmd_utf16: Vec<u16> = std::ffi::OsStr::new(&cmd_line)
@@ -551,7 +565,7 @@ fn launch_server_process_with_mode(
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let title_utf16: Vec<u16> = std::ffi::OsStr::new("Melos Server")
+    let title_utf16: Vec<u16> = std::ffi::OsStr::new(&format!("{} Server", brand::NAME))
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
@@ -626,9 +640,9 @@ fn launch_server_process_with_mode(
     let _ = require_native;
     let log_dir = working_dir.join("logs");
     let log_file_path = if std::fs::create_dir_all(&log_dir).is_ok() {
-        log_dir.join("melos-server.log")
+        log_dir.join(brand::SERVER_LOG_FILE)
     } else {
-        std::env::temp_dir().join("melos-server.log")
+        std::env::temp_dir().join(brand::SERVER_LOG_FILE)
     };
     let log_file = OpenOptions::new()
         .create(true)
@@ -660,14 +674,17 @@ fn launch_server_process_with_mode(
         ]);
         c
     } else {
-        return Err(
-            "Native melos-server binary was not found. Please run 'melos-server --register-only' in your Melos installation folder to register ~/.melos/server.json (or set MELOS_HOME)."
-                .to_string(),
-        );
+        return Err(format!(
+            "Native {server} binary was not found. Please run '{server} --register-only' in your {name} installation folder to register ~/{home}/server.json (or set {env_home}).",
+            server = brand::SERVER_NAME,
+            name = brand::NAME,
+            home = brand::HOME_DIR,
+            env_home = brand::ENV_HOME,
+        ));
     };
 
     for (k, _) in std::env::vars() {
-        if SCRUBBED_BATCH_ENV_KEYS.contains(&k.to_ascii_lowercase().as_str()) {
+        if is_scrubbed_env_key(&k) {
             cmd.env_remove(&k);
         }
     }

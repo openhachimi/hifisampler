@@ -2,6 +2,7 @@
 //! and UTAU argument/pitch/flag parsing for Melos.
 
 pub mod audio;
+pub mod brand;
 pub mod cache;
 pub mod utau;
 pub mod wavtool;
